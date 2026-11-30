@@ -115,11 +115,12 @@ class KernelResult:
 class ConjugateModulation():
     """Measures K_m,+2 (modulation factor) and the conjugate K_m,-2 from runs at known polarization angles."""
 
-    def __init__(self, runs, A=1., harmonics=(2,), spmap=None, k0=None, mode='auto',
+    def __init__(self, runs, A=1., harmonics=None, spmap=None, k0=None, mode='auto',
                  clocking=False, phiLab=0., peakCut=True, nSigma=3., edgeCut=False):
-        """runs: list of (angle [deg], GRun or path); spmap: spurious map file (m=2); k0: {m: (K_m0, sigma)}."""
+        """runs: list of (angle [deg], GRun or path); spmap: spurious map file (m=2); k0: {m: (K_m0, sigma)};
+        harmonics=None: m=2,4 with 3+ angles, only m=2 with 2 angles (m=4 too if k0 gives K_4,0)."""
         self.A = A
-        self.harmonics = tuple(harmonics)
+        self.harmonics = None if harmonics is None else tuple(harmonics)
         self.mode = mode
         self.k0 = {m: (complex(v[0]), complex(v[1]) if len(v) > 1 else 0j) for m, v in (k0 or {}).items()}
         angles = np.array([float(a) for a, _ in runs])
@@ -143,6 +144,9 @@ class ConjugateModulation():
                 run.MakeMaps(self.spGPD)
         self.results = {}
         self.CheckAngles()
+        if self.harmonics is None:
+            self.harmonics = self.DefaultHarmonics()
+        print(f'  Harmonics: m = {", ".join(map(str, self.harmonics))}')
 
     # ------------------------------------------------------------ inputs
     def _LoadSpurious(self, path):
@@ -223,6 +227,18 @@ class ConjugateModulation():
         """Fraction of events of each run falling in spurious-map bins without information (error = 0)."""
         empty = (self.spGPD.GetQerr().ravel() == 0)
         return [np.mean(empty[run.BinIndexes(self.spGPD)]) for run in self.runs]
+
+    def DefaultHarmonics(self):
+        """3+ angles: m=2 and 4 (every element can be solved); 2 angles: m=2 only, with a warning for m=4."""
+        if len(self.runs) >= 3:
+            return (2, 4)
+        if self.spGPD is None and 2 not in self.k0:
+            print('  WARNING: two angles without a spurious map: K_2,0 is unknown, give --spmap (or --k0 2 ...)')
+        if 4 in self.k0:
+            return (2, 4)
+        print('  WARNING: only two angles: m=4 is not computed. K_4,0 is unknown (the spurious map is m=2 only)\n'
+              '           and two angles cannot determine it. Add a third angle (e.g. 0/45/90) or give --k0 4 RE IM [SIGMA].')
+        return (2,)
 
     # ------------------------------------------------------------ solving
     def ChooseMode(self, m):
@@ -374,22 +390,39 @@ class ConjugateModulation():
                 maps['Delta psi [deg]'][ok] = WrapDeg(np.degrees(np.angle(K['K2']) - np.angle(K['Km2'])))
             if 'K0' in K:
                 maps['|K_m,0|'][ok] = np.abs(K['K0'])
+            elif m in self.k0:
+                maps['|K_m,0|'][ok] = abs(self.k0[m][0])
+        if mode == 'known0' and m == 2 and self.spGPD is not None:
+            maps['|K_m,0|'] = np.where(ok, np.abs(self._MapK0(grid)), np.nan)   # spurious map seen by the events
         print(f'm={m}: solved {ok.sum()} of {ok.size} bins ({nBins}x{nBins}, at least {minCounts} events per run)')
         return {name: z.reshape(nBins, nBins) for name, z in maps.items()}
 
+    def _MapK0(self, grid):
+        """Per-bin K_2,0 = (Q_SP + iU_SP)/2 of the spurious map, averaged over the events of all runs in each bin."""
+        nb = grid.GetRows()*grid.GetColumns()
+        total, n = np.zeros(nb, complex), np.zeros(nb)
+        for run in self.runs:
+            idx = run.BinIndexes(self.spGPD)
+            k0 = 0.5*(self.spGPD.GetQ().ravel()[idx] + 1j*self.spGPD.GetU().ravel()[idx])
+            b = run.BinIndexes(grid)
+            total += np.bincount(b, k0.real, nb) + 1j*np.bincount(b, k0.imag, nb)
+            n += np.bincount(b, minlength=nb)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            return total/n
+
     def PlotMaps(self, m, nBins=30, minCounts=200):
-        """Draws counts, |K_m,+2|, r and Delta psi (or |K_m,0|) maps of harmonic m."""
+        """Draws counts, |K_m,+2|, |K_m,-2|, r, Delta psi and |K_m,0| (fitted, given or from the spurious map) maps."""
         maps = self.MakeMaps(m, nBins, minCounts)
-        Fig = GFigure(2, 2)
-        Fig.SetFigureTitle(f'Kernel maps, m={m}  ({nBins}x{nBins} bins)')
-        last = 'Delta psi [deg]' if np.isfinite(maps['Delta psi [deg]']).any() else '|K_m,0|'
-        for position, name in enumerate(('counts', '|K_m,+2|', 'r', last)):
+        Fig = GFigure(2, 3)
+        Fig.SetFigureTitle(f'Kernel maps, m={m}  ({nBins}x{nBins} bins, mode {self.ChooseMode(m)})')
+        for position, name in enumerate(('counts', '|K_m,+2|', '|K_m,-2|', 'r', 'Delta psi [deg]', '|K_m,0|')):
             z = maps[name]
             finite = z[np.isfinite(z)]
-            vmin, vmax = (-180., 180.) if name == last and last.startswith('Delta') else \
-                (0., np.percentile(finite, 99) if finite.size else 1.)
+            vmin, vmax = (-180., 180.) if name.startswith('Delta') else (0., np.percentile(finite, 99) if finite.size else 1.)
             mapId = Fig.AddMap(z, vmin=vmin, vmax=vmax, position=position)
             label = Label(name, m)
+            if name == '|K_m,0|' and m == 2 and self.spGPD is not None and self.ChooseMode(m) == 'known0':
+                label += ' (spurious map)'
             Fig.AddColorBar(mapId, label, position=position)
             Fig.AxesLabels('X [mm]', 'Y [mm]', position=position)
             Fig.SetTitle(label, position=position)
@@ -428,7 +461,8 @@ if __name__ == '__main__':
     parser.add_argument('--run', nargs=2, action='append', metavar=('ANGLE', 'PATH'), default=[],
                         help='Polarization angle [deg] in the detector frame (or clocking angle with --clocking) and file/dir; repeat for every run')
     parser.add_argument('--A', type=float, default=1., help='Polarization degree of the beam (default 1)')
-    parser.add_argument('--harmonics', type=int, nargs='+', default=[2], help='Harmonics m to analyse (default 2)')
+    parser.add_argument('--harmonics', type=int, nargs='+', default=None,
+                        help='Harmonics m to analyse (default: 2 and 4 with 3+ angles, 2 with two angles)')
     parser.add_argument('--spmap', type=str, default=None, help='Spurious map file (SpMap*.fits): gives K_2,0 event by event')
     parser.add_argument('--k0', nargs='+', action='append', default=[], metavar='M RE IM [SIGMA]',
                         help='Known K_m,0 for harmonic M (and its error SIGMA, systematic); repeatable')
@@ -440,7 +474,8 @@ if __name__ == '__main__':
     parser.add_argument('--no-peak-cut', action='store_true', help='Do not keep only the events under the PHA peak')
     parser.add_argument('--nsigma', type=float, default=3., help='PHA peak cut width in sigma (default 3)')
     parser.add_argument('--edge-cut', action='store_true', help='Keep only |x|,|y| < 7 mm')
-    parser.add_argument('--maps', type=int, default=0, metavar='NBINS', help='Also solve in NBINS x NBINS bins and draw the maps')
+    parser.add_argument('--maps', type=int, default=20, metavar='NBINS',
+                        help='Solve also in NBINS x NBINS bins and draw the kernel maps (default 20, 0 = no maps)')
     parser.add_argument('--min-counts', type=int, default=200, help='Minimum events per run in a map bin (default 200)')
     parser.add_argument('--target-r', type=float, default=None, help='Print the events needed to detect this r at 3 sigma (eq. 55)')
     parser.add_argument('--no-show', action='store_true', help='Do not open the plot windows')
