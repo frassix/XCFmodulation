@@ -137,6 +137,10 @@ class ConjugateModulation():
             raise ValueError('At least two runs are needed')
         self.spGPD = self._LoadSpurious(spmap) if spmap else None
         self.spPath = spmap
+        if self.spGPD is not None:
+            # same correction as the rest of the code: q, u of every event minus Q_SP, U_SP of its spatial bin
+            for run in self.runs:
+                run.MakeMaps(self.spGPD)
         self.results = {}
         self.CheckAngles()
 
@@ -166,13 +170,13 @@ class ConjugateModulation():
             print(f'  {len(self.thetas)} angles, condition number of the full system: {np.linalg.cond(X):.2f}')
 
     def Moments(self, m, binGrid=None):
-        """Returns (d, cov, N) of each run: mean of exp(i m phi) minus the spurious map (m=2), and its covariance."""
+        """Returns (d, cov, N) of each run: mean of exp(i m phi) (m=2: spurious-corrected (q + iu)/2) and its covariance."""
         d, cov, N = [], [], []
         for run in self.runs:
-            w = np.exp(1j*m*run.GetPhi())
             if m == 2 and self.spGPD is not None:
-                idx = run.BinIndexes(self.spGPD)
-                w = w - 0.5*(self.spGPD.GetQ().ravel()[idx] + 1j*self.spGPD.GetU().ravel()[idx])
+                w = 0.5*(run.GetQ() + 1j*run.GetU())   # GRun q = 2cos2phi - Q_SP(bin), u = 2sin2phi - U_SP(bin)
+            else:
+                w = np.exp(1j*m*run.GetPhi())
             if binGrid is None:
                 d.append(w.mean())
                 cov.append(np.cov(np.vstack((w.real, w.imag)))/len(w))
@@ -222,13 +226,13 @@ class ConjugateModulation():
 
     # ------------------------------------------------------------ solving
     def ChooseMode(self, m):
-        """auto: 'full' with >= 3 runs, 'known0' with 2 runs if K_m0 is available (map for m=2 or given)."""
+        """auto: 'known0' whenever K_m0 is available (spurious map for m=2, or given), else 'full' with >= 3 runs."""
         if self.mode != 'auto':
             return self.mode
-        if len(self.runs) >= 3:
-            return 'full'
         if (m == 2 and self.spGPD is not None) or m in self.k0:
             return 'known0'
+        if len(self.runs) >= 3:
+            return 'full'
         raise ValueError(f'm={m}: two runs need K_{m},0 from outside: give a spurious map (m=2), k0 for m={m}, '
                          f'a third angle, or mode="noconj" (assumes K_{m},-2 = 0)')
 
@@ -291,8 +295,9 @@ class ConjugateModulation():
         lines = ['\n' + '='*90, f'HARMONIC m = {m}   mode: {MODE_TEXT[r.mode]}   runs: {len(r.thetas)}   A = {self.A}']
         if m == 2 and self.spGPD is not None:
             empty = ', '.join(f'{100*f:.2f}%' for f in self.EmptyMapFraction())
-            lines.append(f'Spurious map subtracted event by event: {self.spPath}   (events in empty map bins: {empty})')
-        if r.mode == 'known0':
+            lines.append(f'Spurious map subtracted from q, u of every event (same spatial bin): {self.spPath}')
+            lines.append(f'Events in map bins without information (not corrected): {empty}')
+        if r.mode == 'known0' and m in self.k0:
             lines.append(f'K_{m},0 subtracted (besides the map): {r.K0.real:+.6f} {r.K0.imag:+.6f}i')
         lines.append(f'{"":18s}{"value":>12s}{"stat":>11s}{"syst":>11s}')
         for k, term in enumerate(terms):
@@ -428,7 +433,8 @@ if __name__ == '__main__':
     parser.add_argument('--k0', nargs='+', action='append', default=[], metavar='M RE IM [SIGMA]',
                         help='Known K_m,0 for harmonic M (and its error SIGMA, systematic); repeatable')
     parser.add_argument('--mode', choices=('auto', 'known0', 'full', 'noconj'), default='auto',
-                        help='auto: full with >=3 runs, known0 with 2 runs; noconj assumes K_m,-2 = 0')
+                        help='auto: known0 when K_m,0 is known (spurious map for m=2, --k0), else full with >=3 runs; '
+                             'full fits K_m,0 too (with a map: the residual after the map); noconj assumes K_m,-2 = 0')
     parser.add_argument('--clocking', action='store_true', help='ANGLE values are clocking angles chi: theta = phi_lab - chi')
     parser.add_argument('--phi-lab', type=float, default=0., help='Beam polarization angle in the lab [deg] (with --clocking)')
     parser.add_argument('--no-peak-cut', action='store_true', help='Do not keep only the events under the PHA peak')

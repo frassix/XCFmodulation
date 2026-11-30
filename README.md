@@ -145,15 +145,20 @@ M_m(θ) = <exp(i m φ)> = K_m,0 + A/2 · K_m,+2 · exp(+2iθ) + A/2 · K_m,−2 
 * `K_m,0` is the spurious term.
 * `A` is the polarization degree of the beam.
 
-What is solved depends on the runs you give:
+**Spurious map (m = 2), the standard input.** Give the map made by `XCFspurious.py` with `--spmap`. Every run is then corrected exactly like the rest of the code does, with `GRun.MakeMaps(spmap)`: the `q` and `u` of every event lose the `Q_SP` and `U_SP` of the map bin where the event falls. The analysis then continues on those corrected values, so `K_2,0` is the map and only `K_2,±2` are left to solve.
 
-| Runs | Mode | What you need | Result |
+The map's per-bin errors (`QERR`, `UERR`) are propagated as a **systematic**, weighted by where each run's events fall. It is quoted separately from the statistical error because it does not shrink with more events (section 8). Events falling in map bins without information are not corrected, and their fraction is printed.
+
+What is solved:
+
+| K<sub>m,0</sub> | Runs | Mode (`auto` picks it) | Result |
 |---|---|---|---|
-| 2 | `known0` (default) | K<sub>m,0</sub> from outside: the spurious map (m = 2) or `--k0` | K<sub>m,±2</sub>, exact inversion of eqs. (34)–(37) |
-| 3 or more | `full` (default) | nothing | K<sub>m,0</sub>, K<sub>m,±2</sub> by weighted least squares, plus χ²/dof when over-determined |
-| 2 | `noconj` | assumes K<sub>m,−2</sub> = 0 (section 9) | K<sub>m,0</sub>, K<sub>m,+2</sub>; with a 90° pair, K<sub>m,0</sub> is exact even if K<sub>m,−2</sub> ≠ 0 |
+| known: spurious map (m = 2) or `--k0` | 2 | `known0` | K<sub>m,±2</sub>, exact inversion of eqs. (34)–(37) |
+| known: spurious map (m = 2) or `--k0` | 3 or more | `known0` | K<sub>m,±2</sub> by weighted least squares, plus χ²/dof: a check of the map and of the model |
+| not known (e.g. m = 4 without `--k0`) | 3 or more | `full` | K<sub>m,0</sub>, K<sub>m,±2</sub> by weighted least squares |
+| not known | 2 | `noconj` (only if asked) | assumes K<sub>m,−2</sub> = 0 (section 9); with a 90° pair, K<sub>m,0</sub> is exact even if K<sub>m,−2</sub> ≠ 0 |
 
-**Spurious map (m = 2).** With `--spmap`, the map written by `XCFspurious.py` is subtracted **event by event** at each event's position (`K_2,0(x, y) = (Q_SP + i U_SP)/2`). This takes care of the spatial dependence. Its per-bin errors (`QERR`, `UERR`) are propagated as a **systematic**, quoted separately from the statistical error because it does not shrink with more events (section 8). With 3 or more angles, the map is still subtracted and the fitted `K_2,0` is the residual, which should be ≈ 0. That makes it a direct check of the map.
+`--mode full` with a map fits K<sub>2,0</sub> on top of it: the fitted value is the residual left by the map, which should be ≈ 0.
 
 **Angles.** By default `ANGLE` is θ, the beam polarization angle in the detector frame. With `--clocking`, `ANGLE` is the rotation-stage angle χ and `θ = phi_lab − χ` (eq. 4). Moduli and `r` do not depend on the absolute angle, only `Δψ` does (remark 1.2). Choose Δ = 45° and avoid multiples of 90° (no solution) and of 60° (hexagonal lattice). The script prints the noise amplification `G = 1/|sin 2Δ|` and warns about bad choices.
 
