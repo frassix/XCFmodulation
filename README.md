@@ -145,28 +145,40 @@ M_m(θ) = <exp(i m φ)> = K_m,0 + A/2 · K_m,+2 · exp(+2iθ) + A/2 · K_m,−2 
 * `K_m,0` is the spurious term.
 * `A` is the polarization degree of the beam.
 
-What is solved depends on the runs you give:
+**Spurious map (m = 2), the standard input.** Give the map made by `XCFspurious.py` with `--spmap`. Every run is then corrected exactly like the rest of the code does, with `GRun.MakeMaps(spmap)`: the `q` and `u` of every event lose the `Q_SP` and `U_SP` of the map bin where the event falls. The analysis then continues on those corrected values, so `K_2,0` is the map and only `K_2,±2` are left to solve.
 
-| Runs | Mode | What you need | Result |
+The map's per-bin errors (`QERR`, `UERR`) are propagated as a **systematic**, weighted by where each run's events fall. It is quoted separately from the statistical error because it does not shrink with more events (section 8). Events falling in map bins without information are not corrected, and their fraction is printed.
+
+What is solved:
+
+| K<sub>m,0</sub> | Runs | Mode (`auto` picks it) | Result |
 |---|---|---|---|
-| 2 | `known0` (default) | K<sub>m,0</sub> from outside: the spurious map (m = 2) or `--k0` | K<sub>m,±2</sub>, exact inversion of eqs. (34)–(37) |
-| 3 or more | `full` (default) | nothing | K<sub>m,0</sub>, K<sub>m,±2</sub> by weighted least squares, plus χ²/dof when over-determined |
-| 2 | `noconj` | assumes K<sub>m,−2</sub> = 0 (section 9) | K<sub>m,0</sub>, K<sub>m,+2</sub>; with a 90° pair, K<sub>m,0</sub> is exact even if K<sub>m,−2</sub> ≠ 0 |
+| known: spurious map (m = 2) or `--k0` | 2 | `known0` | K<sub>m,±2</sub>, exact inversion of eqs. (34)–(37) |
+| known: spurious map (m = 2) or `--k0` | 3 or more | `known0` | K<sub>m,±2</sub> by weighted least squares, plus χ²/dof: a check of the map and of the model |
+| not known (e.g. m = 4 without `--k0`) | 3 or more | `full` | K<sub>m,0</sub>, K<sub>m,±2</sub> by weighted least squares |
+| not known | 2 | `noconj` (only if asked) | assumes K<sub>m,−2</sub> = 0 (section 9); with a 90° pair, K<sub>m,0</sub> is exact even if K<sub>m,−2</sub> ≠ 0 |
 
-**Spurious map (m = 2).** With `--spmap`, the map written by `XCFspurious.py` is subtracted **event by event** at each event's position (`K_2,0(x, y) = (Q_SP + i U_SP)/2`). This takes care of the spatial dependence. Its per-bin errors (`QERR`, `UERR`) are propagated as a **systematic**, quoted separately from the statistical error because it does not shrink with more events (section 8). With 3 or more angles, the map is still subtracted and the fitted `K_2,0` is the residual, which should be ≈ 0. That makes it a direct check of the map.
+`--mode full` with a map fits K<sub>2,0</sub> on top of it: the fitted value is the residual left by the map, which should be ≈ 0.
 
 **Angles.** By default `ANGLE` is θ, the beam polarization angle in the detector frame. With `--clocking`, `ANGLE` is the rotation-stage angle χ and `θ = phi_lab − χ` (eq. 4). Moduli and `r` do not depend on the absolute angle, only `Δψ` does (remark 1.2). Choose Δ = 45° and avoid multiples of 90° (no solution) and of 60° (hexagonal lattice). The script prints the noise amplification `G = 1/|sin 2Δ|` and warns about bad choices.
 
-Two angles, using the spurious map for m = 2 and a known K<sub>4,0</sub> (value 0.003 + 0.001i, error 0.0005) for m = 4, with 20×20 maps:
+**Which harmonics are computed:**
+* **3 or more angles:** values and kernel maps for **m = 2 and m = 4**. m = 2 uses the spurious map if given; m = 4 has K<sub>4,0</sub> fitted.
+* **2 angles plus the spurious map:** **only m = 2**, with a warning. K<sub>4,0</sub> is unknown (the map is m = 2 only) and two angles cannot determine it. Giving `--k0 4 RE IM [SIGMA]` brings m = 4 back.
+* **`--harmonics`** overrides this choice.
+
+The kernel maps (counts, |K<sub>m,+2</sub>|, |K<sub>m,−2</sub>|, r, Δψ, |K<sub>m,0</sub>|) are drawn by default on a 20×20 grid. `--maps N` changes the grid, `--maps 0` turns them off.
+
+Three angles (0°, 90°, 45°, the programme of section 9.2) and the spurious map: everything for m = 2 and 4:
 
 ```bash
-python XCFconjugate.py --run 0 /data/GPD35/0Deg/ --run 45 /data/GPD35/45Deg/ --spmap SpMap.fits --harmonics 2 4 --k0 4 0.003 0.001 0.0005 --maps 20
+python XCFconjugate.py --run 0 /data/0Deg/ --run 90 /data/90Deg/ --run 45 /data/45Deg/ --spmap SpMap.fits
 ```
 
-The minimal three-run programme of section 9.2 (0°, 90°, 45°), with nothing taken from outside:
+Two angles and the spurious map: m = 2 only:
 
 ```bash
-python XCFconjugate.py --run 0 /data/0Deg/ --run 90 /data/90Deg/ --run 45 /data/45Deg/ --harmonics 2 4
+python XCFconjugate.py --run 0 /data/GPD35/0Deg/ --run 45 /data/GPD35/45Deg/ --spmap SpMap.fits
 ```
 
 Check the implementation against the worked example of section 6:
@@ -175,23 +187,23 @@ Check the implementation against the worked example of section 6:
 python XCFconjugate.py --selftest
 ```
 
-Other options: `--A` (polarization degree, default 1), `--mode`, `--no-peak-cut`, `--nsigma`, `--edge-cut`, `--min-counts` (events per run in a map bin), `--target-r R` (events needed to detect r at 3σ, eq. 55), `--no-show`.
+Other options: `--A` (polarization degree, default 1), `--mode`, `--no-peak-cut`, `--nsigma`, `--edge-cut`, `--harmonics`, `--k0 M RE IM [SIGMA]`, `--min-counts` (events per run in a map bin), `--target-r R` (events needed to detect r at 3σ, eq. 55), `--no-show`.
 
 In Python:
 
 ```python
 from XCFconjugate import ConjugateModulation
 
-cm = ConjugateModulation([(0., '/data/0Deg/'), (45., '/data/45Deg/')],   # (angle [deg], GRun or path)
-                         A=1., harmonics=(2, 4), spmap='SpMap.fits',
-                         k0={4: (0.003+0.001j, 0.0005)})                    # K_4,0 and its error
+cm = ConjugateModulation([(0., '/data/0Deg/'), (90., '/data/90Deg/'), (45., '/data/45Deg/')],  # (angle [deg], GRun or path)
+                         A=1., spmap='SpMap.fits')    # harmonics=None: 2 and 4 with 3 angles, 2 with two
 cm.SolveAll()                          # prints a table per harmonic
 res = cm.results[2]                    # KernelResult
 print(res.K2, res.Km2)                 # complex K_2,+2 and K_2,-2
 print(res.derived['r'])                # (value, stat, syst)
 print(cm.RequiredEvents(r=0.05, nSigma=3, m=2))
 cm.PlotSummary()                       # phi distributions + reduced moments with the fitted ellipse
-cm.PlotMaps(2, nBins=20).GDraw()       # counts, |K_2,+2|, r, Δψ per bin; GDraw shows all the figures
+cm.PlotMaps(4, nBins=20)               # counts, |K_4,+2|, |K_4,-2|, r, Δψ, |K_4,0| per bin
+cm.PlotMaps(2, nBins=20).GDraw()       # GDraw shows all the figures
 ```
 
 **What it prints for each harmonic:** Re and Im of every element, plus `|K_m,+2|`, `|K_m,−2|`, `r` and `Δψ`, each with **stat** and **syst** errors. When the system is over-determined it adds χ²/dof. With two angles it also prints `N_cross` (eq. 61), the number of events above which more statistics stops helping because the K<sub>m,0</sub> systematic dominates.
@@ -200,7 +212,7 @@ cm.PlotMaps(2, nBins=20).GDraw()       # counts, |K_2,+2|, r, Δψ per bin; GDra
 
 **The plots:**
 * **Summary.** The φ distribution of every run with its m = 2, 4 Fourier description. For each harmonic, the reduced moments `d_j` in the complex plane together with the model ellipse `M(θ)`, θ ∈ [0°, 180°), on which every run must lie.
-* **Maps.** The same solution in every bin. Bins with fewer than `--min-counts` events in any run are left empty. In low-count bins `|K_m,−2|` and `r` are biased upward by noise, because a modulus is always positive. Trust the global numbers, and use the maps for spatial trends.
+* **Maps.** The same solution in every bin. For m = 2 with the spurious map, the |K<sub>2,0</sub>| panel shows the map as seen by the events. Bins with fewer than `--min-counts` events in any run are left empty. In low-count bins `|K_m,−2|` and `r` are biased upward by noise, because a modulus is always positive. Trust the global numbers, and use the maps for spatial trends.
 
 ## What is computed
 
