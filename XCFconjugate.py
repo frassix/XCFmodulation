@@ -72,9 +72,13 @@ def Divisors(n):
     return tuple(d for d in range(n, 1, -1) if n % d == 0)
 
 
+RECON_PATTERN = '*_recon.fits'   # files read in a directory and all its subfolders (changed with --pattern)
+
+
 def ReadRun(path, nSigma):
-    """Reads a file/dir with the standard cuts and keeps the events under its own PHA peak (nSigma)."""
-    run = GRun(path)
+    """Reads a file, or every RECON_PATTERN file in a directory and its subfolders, with the standard cuts,
+    and keeps the events under its own PHA peak (nSigma)."""
+    run = GRun(path, pattern=RECON_PATTERN, recursive=True)
     peak = run.CutUnderPeak(nSigma)
     return run, peak
 
@@ -403,7 +407,10 @@ def AssignAngles(runs):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Conjugate modulation (K_m,+2, K_m,-2, r) from two polarization angles, m = 2 and 4.')
     parser.add_argument('--deg', nargs=2, action='append', metavar=('ANGLE', 'PATH'), default=[], required=True,
-                        help='Lab angle [deg] and file/dir of a polarized run; repeat for every angle (2 expected)')
+                        help='Lab angle [deg] and file/dir of a polarized run (all the --pattern files in the dir and its '
+                             'subfolders are stacked); repeat for every angle (2 expected)')
+    parser.add_argument('--pattern', type=str, default=RECON_PATTERN,
+                        help=f'Files read in every directory and its subfolders (default {RECON_PATTERN})')
     parser.add_argument('--sp0', type=str, help='Unpolarized run at 0 deg for the spurious maps (file/dir)')
     parser.add_argument('--sp90', type=str, help='Unpolarized run at 90 deg for the spurious maps (file/dir)')
     parser.add_argument('--spmap', type=str, help='Ready spurious map file (instead of --sp0/--sp90); needs the m=4 HDUs for m=4')
@@ -424,6 +431,7 @@ if __name__ == '__main__':
         parser.error('--save-spmap needs --out')
     if args.out:
         os.makedirs(args.out, exist_ok=True)
+    RECON_PATTERN = args.pattern
 
     Spurious = SpuriousMaps.FromFile(args.spmap) if args.spmap else SpuriousMaps.FromRuns(args.sp0, args.sp90, args.nsigma)
     if args.save_spmap:
