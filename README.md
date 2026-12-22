@@ -30,7 +30,7 @@ Standard cuts, applied on reading (`GRun(path, sCut=False)` turns them off):
 |---|---|
 | `XCFreader.py` | `GRun`: reads a run, applies cuts (PHA peak, edges, ellipse, lines, functions), computes q/u and the Q/U/counts maps |
 | `XCFspurious.py` | `SpuriousMap`: spurious and intrinsic maps from 0°/90° runs, MDP map, saves `SpMap*.fits` (**main script**) |
-| `XCFconjugate.py` | `ConjugateModulation`: kernel elements K<sub>m,0</sub>, K<sub>m,+2</sub>, K<sub>m,−2</sub> (conjugate modulation) from runs at 2 or more polarization angles |
+| `XCFconjugate.py` | Conjugate modulation from two polarization angles: m = 2 and m = 4 spurious maps, corrected M2/M4 maps, K<sub>m,+2</sub>, K<sub>m,−2</sub>, r, Δψ |
 | `XCFgpd.py` | `GPD`: detector geometry and spurious maps read from file; `Track`: draws single event tracks |
 | `XCFGraph.py` | `GFigure`: small matplotlib wrapper; `GPDMaps`: standard plots of a run |
 | `XCFfit.py` | `GF1`: functions written as strings (`"[0] + [1]*x"`); `GFit`: iterative chi2 fit |
@@ -133,74 +133,60 @@ run2.MakeMaps(gpd)                               # q, u, Q, U are now spurious-s
 
 ## Conjugate modulation (`XCFconjugate.py`)
 
-Implements the note *"Extracting the kernel elements from two arbitrary polarization angles"*.
-For harmonic m (2 or 4), the moment of a run at polarization angle θ (detector frame) is
+Implements the note *"Extracting the kernel elements from two arbitrary polarization angles"*, sections 3–8.
+For harmonic m (2 and 4), the moment of a run at polarization angle θ is
 
 ```
 M_m(θ) = <exp(i m φ)> = K_m,0 + A/2 · K_m,+2 · exp(+2iθ) + A/2 · K_m,−2 · exp(−2iθ)
 ```
 
-* `K_2,+2` is the modulation factor μ.
-* `K_m,−2` is the **conjugate** term. It is quoted as `r = |K_m,−2| / |K_m,+2|` and `Δψ = arg K_m,+2 − arg K_m,−2`.
-* `K_m,0` is the spurious term.
-* `A` is the polarization degree of the beam.
-
-What is solved depends on the runs you give:
-
-| Runs | Mode | What you need | Result |
-|---|---|---|---|
-| 2 | `known0` (default) | K<sub>m,0</sub> from outside: the spurious map (m = 2) or `--k0` | K<sub>m,±2</sub>, exact inversion of eqs. (34)–(37) |
-| 3 or more | `full` (default) | nothing | K<sub>m,0</sub>, K<sub>m,±2</sub> by weighted least squares, plus χ²/dof when over-determined |
-| 2 | `noconj` | assumes K<sub>m,−2</sub> = 0 (section 9) | K<sub>m,0</sub>, K<sub>m,+2</sub>; with a 90° pair, K<sub>m,0</sub> is exact even if K<sub>m,−2</sub> ≠ 0 |
-
-**Spurious map (m = 2).** With `--spmap`, the map written by `XCFspurious.py` is subtracted **event by event** at each event's position (`K_2,0(x, y) = (Q_SP + i U_SP)/2`). This takes care of the spatial dependence. Its per-bin errors (`QERR`, `UERR`) are propagated as a **systematic**, quoted separately from the statistical error because it does not shrink with more events (section 8). With 3 or more angles, the map is still subtracted and the fitted `K_2,0` is the residual, which should be ≈ 0. That makes it a direct check of the map.
-
-**Angles.** By default `ANGLE` is θ, the beam polarization angle in the detector frame. With `--clocking`, `ANGLE` is the rotation-stage angle χ and `θ = phi_lab − χ` (eq. 4). Moduli and `r` do not depend on the absolute angle, only `Δψ` does (remark 1.2). Choose Δ = 45° and avoid multiples of 90° (no solution) and of 60° (hexagonal lattice). The script prints the noise amplification `G = 1/|sin 2Δ|` and warns about bad choices.
-
-Two angles, using the spurious map for m = 2 and a known K<sub>4,0</sub> (value 0.003 + 0.001i, error 0.0005) for m = 4, with 20×20 maps:
+* `K_m,0` is the spurious term, taken from the spurious maps.
+* `|K_2,+2|` is the modulation factor μ.
+* `K_m,−2` is the conjugate term, quoted as `r = |K_m,−2| / |K_m,+2|` and `Δψ = arg K_m,+2 − arg K_m,−2`.
+* `A` is the beam polarization degree (default 1, i.e. Bragg diffraction at 45°).
 
 ```bash
-python XCFconjugate.py --run 0 /data/GPD35/0Deg/ --run 45 /data/GPD35/45Deg/ --spmap SpMap.fits --harmonics 2 4 --k0 4 0.003 0.001 0.0005 --maps 20
+python XCFconjugate.py --deg -120 /data/GPD35/pol_m120/ --deg -75 /data/GPD35/pol_m75/ --sp0 /data/GPD35/sp0/ --sp90 /data/GPD35/sp90/ --out plots/ --save-spmap
 ```
 
-The minimal three-run programme of section 9.2 (0°, 90°, 45°), with nothing taken from outside:
+With a spurious map already saved by a previous run (it must contain the m = 4 HDUs, otherwise only m = 2 is done):
 
 ```bash
-python XCFconjugate.py --run 0 /data/0Deg/ --run 90 /data/90Deg/ --run 45 /data/45Deg/ --harmonics 2 4
+python XCFconjugate.py --deg -120 /data/GPD35/pol_m120/ --deg -75 /data/GPD35/pol_m75/ --spmap plots/SpMap.fits --out plots/
 ```
 
-Check the implementation against the worked example of section 6:
+What it does:
 
-```bash
-python XCFconjugate.py --selftest
-```
+1. **Reads every run.** `--deg ANGLE PATH` gives a polarized run (one file, or all the `*.fits` in a directory) and its lab angle; repeat it for each angle. Every run, spurious ones included, gets the standard cuts and keeps the events within ±3σ (`--nsigma`) of **its own** PHA peak.
+2. **Builds the spurious maps** from the unpolarized runs `--sp0` and `--sp90`: `(Q_0 + Q_90)/2` per bin with cos 2φ, sin 2φ (m = 2), and the same with cos 4φ, sin 4φ (m = 4, giving K<sub>4,0</sub>). The m = 2 map is identical to the one `XCFspurious.py` makes from the same runs. `--save-spmap` writes `OUT/SpMap.fits`: the usual HDUs, readable by all the other scripts, plus `Q4_SP`, `U4_SP`, `Q4ERR`, `U4ERR`.
+3. **Corrects every run.** The `q`, `u` of each event lose the m = 2 map value of its spatial bin (`GRun.MakeMaps`), and `exp(4iφ)` loses the m = 4 value. It draws the corrected modulation `2|M2|` and angle `½ arg M2` of each run, the standard polarization plots.
+4. **Measures m = 2.** For each pair of runs it computes the analytic two-angle inversion (eqs. 34–37), giving `|K_2,+2|`, `|K_2,−2|`, `r` and `Δψ`, globally and per bin.
+5. **Measures m = 4** the same way, after the m = 4 correction: corrected `2|M4|`, `½ arg M4`, then `|K_4,+2|`, `|K_4,−2|`, `r_4` and `Δψ_4`.
 
-Other options: `--A` (polarization degree, default 1), `--mode`, `--no-peak-cut`, `--nsigma`, `--edge-cut`, `--min-counts` (events per run in a map bin), `--target-r R` (events needed to detect r at 3σ, eq. 55), `--no-show`.
+**Angles.** θ<sub>j</sub> = ψ<sub>1</sub> ± (lab<sub>j</sub> − lab<sub>1</sub>):
+* **Absolute phase:** the measured polarization angle ψ<sub>1</sub> of the first `--deg` run (corrected `½ arg M2`).
+* **Separation:** taken from the rotation stage.
+* **Direction (±):** taken from the data, by comparing the measured angles of the runs.
 
-In Python:
+The relative angle is taken from the stage, not from each run's measured angle, because the conjugate term itself shifts the measured angle by a few degrees; using it would absorb part of the signal. The script prints, for every run, the lab angle, the measured ψ, the θ used and their difference. It warns if they disagree by more than 5°.
 
-```python
-from XCFconjugate import ConjugateModulation
+Moduli and `r` do not depend on the absolute phase; `Δψ` does (remark 1.2).
 
-cm = ConjugateModulation([(0., '/data/0Deg/'), (45., '/data/45Deg/')],   # (angle [deg], GRun or path)
-                         A=1., harmonics=(2, 4), spmap='SpMap.fits',
-                         k0={4: (0.003+0.001j, 0.0005)})                    # K_4,0 and its error
-cm.SolveAll()                          # prints a table per harmonic
-res = cm.results[2]                    # KernelResult
-print(res.K2, res.Km2)                 # complex K_2,+2 and K_2,-2
-print(res.derived['r'])                # (value, stat, syst)
-print(cm.RequiredEvents(r=0.05, nSigma=3, m=2))
-cm.PlotSummary()                       # phi distributions + reduced moments with the fitted ellipse
-cm.PlotMaps(2, nBins=20).GDraw()       # counts, |K_2,+2|, r, Δψ per bin; GDraw shows all the figures
-```
+**Pairs.** With more than two `--deg` runs every pair is analysed separately. Pairs about 90° apart are skipped, because K<sub>+2</sub> and K<sub>−2</sub> cannot be separated (eq. 22). Pairs at a multiple of 60° get a warning (hexagonal lattice, eq. 25).
 
-**What it prints for each harmonic:** Re and Im of every element, plus `|K_m,+2|`, `|K_m,−2|`, `r` and `Δψ`, each with **stat** and **syst** errors. When the system is over-determined it adds χ²/dof. With two angles it also prints `N_cross` (eq. 61), the number of events above which more statistics stops helping because the K<sub>m,0</sub> systematic dominates.
+**Errors** (printed and in the figure titles):
+* **stat:** from the per-event covariance of each run, propagated through the inversion.
+* **syst:** from the per-bin errors of the spurious map, weighted by where each run's events fall (section 8). It does not shrink with more events.
 
-**Statistical errors** come from the measured per-event (co)variance of cos mφ and sin mφ in each run. This is eq. (48) without the isotropic approximation, propagated through the linear solution. For 0°/45° they reproduce the note's Table 2 Monte Carlo (0.0158 for N<sub>tot</sub> = 8000).
+**Map binning (automatic).** Every map uses the finest grid where at least half of the events sit in bins whose statistical error is small enough:
+* **K maps (r, |K<sub>m,±2</sub>|, Δψ) and spurious-map plots:** the error must be ≤ ½ of the global value, i.e. the value at ≥ 2σ.
+* **Corrected M2/M4 maps of each run:** the error must be ≤ 1/5 of the global value (angle error ≲ 6° per bin).
 
-**The plots:**
-* **Summary.** The φ distribution of every run with its m = 2, 4 Fourier description. For each harmonic, the reduced moments `d_j` in the complex plane together with the model ellipse `M(θ)`, θ ∈ [0°, 180°), on which every run must lie.
-* **Maps.** The same solution in every bin. Bins with fewer than `--min-counts` events in any run are left empty. In low-count bins `|K_m,−2|` and `r` are biased upward by noise, because a modulus is always positive. Trust the global numbers, and use the maps for spatial trends.
+Bins with a larger error are left blank. `--bins N` (K maps) and `--pol-bins N` (run maps) force a fixed grid. The spurious maps saved to `SpMap.fits` and used for the correction always keep their full 300×300 grid; only their plots are rebinned.
+
+**Output.** Each figure shows one quantity: its map on the left and the distribution of the bins on the right. With `--out DIR`, every figure is saved there as PNG (plus `SpMap.fits` with `--save-spmap`). Nothing else is written. File names start with the run or the pair (`deg-120_M2_angle.png`, `deg-120_deg-75_m2_r.png`, `spurious_m4.png`, …). `--no-show` skips the windows.
+
+Options: `--A` (beam polarization degree, default 1), `--nsigma` (PHA cut, default 3), `--bins`, `--pol-bins`, `--out`, `--save-spmap`, `--no-show`.
 
 ## What is computed
 

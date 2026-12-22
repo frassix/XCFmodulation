@@ -1,33 +1,32 @@
-"""Conjugate modulation: kernel elements K_{m,0}, K_{m,+2}, K_{m,-2} from runs taken at different polarization angles.
+"""Conjugate modulation from two polarization angles (note "Extracting the kernel elements from two arbitrary
+polarization angles"): spurious maps for m=2 (cos/sin 2phi) and m=4 (cos/sin 4phi) from unpolarized 0/90 deg runs,
+spurious-corrected M2 and M4 maps of every run, and the analytic kernel elements K_m,+2, K_m,-2, r and Delta psi.
 
-Model (note "Extracting the kernel elements from two arbitrary polarization angles", eq. 3):
-    M_m(theta) = K_m0 + A/2 K_m2 exp(+2i theta) + A/2 K_m-2 exp(-2i theta),   M_m = <exp(i m phi)>
-theta is the polarization angle in the detector frame. Two angles need K_m0 from outside (spurious map or a value);
-three or more angles determine all three elements, with a chi2 test when the system is over-determined.
+Model (eq. 3): M_m(theta) = <exp(i m phi)> = K_m,0 + A/2 K_m,+2 exp(+2i theta) + A/2 K_m,-2 exp(-2i theta)
 """
 import argparse
-from dataclasses import dataclass, field
+import itertools
+import os
 
 import numpy as np
 from astropy.io import fits
+from matplotlib import pyplot as plt
 
 from XCFGraph import GFigure
 from XCFgpd import GPD
 from XCFreader import GRun
 
-V_ISO = 0.5  # per-event variance of cos(m phi) and sin(m phi) in the isotropic approximation (eq. 49)
-TERMS = {'known0': ('K2', 'Km2'), 'full': ('K0', 'K2', 'Km2'), 'noconj': ('K0', 'K2')}
-MODE_TEXT = {'known0': 'K_m0 known (subtracted)', 'full': 'all three elements fitted', 'noconj': 'K_m-2 assumed 0 (section 9)'}
+V_ISO = 0.5          # per-event variance of cos(m phi), sin(m phi) in the isotropic approximation (eq. 49)
+HARMONICS = (2, 4)
+SNR_K = 2.           # kernel and spurious maps: grid where the value is >= 2 sigma in most bins
+SNR_RUN = 5.         # corrected M2/M4 maps of each run: >= 5 sigma, i.e. angle error <~ 6 deg per bin
+BIN_CHOICES = (300, 150, 100, 75, 60, 50, 40, 30, 25, 20, 15, 12, 10, 8, 6, 5, 4, 3, 2)
+K_NAMES = ('|K+2|', '|K-2|', 'r', 'Delta psi')
 
 
-# ---------------------------------------------------------------- math (usable without data)
-def Model(theta, K0, K2, Km2, A=1.):
-    """Eq. (3): moment M_m expected at detector polarization angle theta [rad]."""
-    return K0 + 0.5*A*K2*np.exp(2j*theta) + 0.5*A*Km2*np.exp(-2j*theta)
-
-
+# ---------------------------------------------------------------- math
 def TwoAngleClosedForm(d1, d2, theta1, theta2, A=1.):
-    """Eqs. (33)-(37): (K_m2, K_m-2) from the reduced moments d_j = M_j - K_m0 of two runs (closed form, for checks)."""
+    """Eqs. (33)-(37): (K_m,+2, K_m,-2) from the reduced moments d_j = M_j - K_m,0 of two runs (works on arrays)."""
     c1, s1, c2, s2 = np.cos(2*theta1), np.sin(2*theta1), np.cos(2*theta2), np.sin(2*theta2)
     L = c1*s2 - c2*s1
     P = (s2*np.real(d1) - s1*np.real(d2))/L
@@ -37,431 +36,420 @@ def TwoAngleClosedForm(d1, d2, theta1, theta2, A=1.):
     return ((P+R) + 1j*(T-S))/A, ((P-R) + 1j*(T+S))/A
 
 
-def DesignMatrix(thetas, A, terms):
-    """Real design matrix: rows (Re d_1, Im d_1, Re d_2, ...), columns (Re, Im) of each unknown in `terms`."""
-    rows = []
-    for theta in thetas:
-        z = np.exp(2j*theta)
-        coefficient = {'K0': 1.+0j, 'K2': 0.5*A*z, 'Km2': 0.5*A*np.conj(z)}
-        re, im = [], []
-        for term in terms:
-            g = coefficient[term]
-            re += [g.real, -g.imag]
-            im += [g.imag, g.real]
-        rows += [re, im]
-    return np.array(rows)
-
-
-def SolveKernel(thetas, A, d, cov, terms):
-    """Weighted least squares of d_j = model (any leading batch dims); returns (params, cov, chi2, dof, estimator L)."""
-    X = DesignMatrix(thetas, A, terms)
-    nRuns = len(thetas)
-    y = np.stack([np.real(d), np.imag(d)], axis=-1).reshape(*np.shape(d)[:-1], 2*nRuns)
-    Cinv = np.linalg.inv(cov)                                        # (..., nRuns, 2, 2)
-    W = np.zeros(Cinv.shape[:-3] + (2*nRuns, 2*nRuns))
-    for j in range(nRuns):
-        W[..., 2*j:2*j+2, 2*j:2*j+2] = Cinv[..., j, :, :]
-    F = np.einsum('ia,...ij,jb->...ab', X, W, X)
-    if np.any(np.linalg.cond(F) > 1e12):
-        raise np.linalg.LinAlgError('singular system')
-    pcov = np.linalg.inv(F)
-    L = np.einsum('...ab,ib,...ij->...aj', pcov, X, W)
-    p = np.einsum('...aj,...j->...a', L, y)
-    res = y - np.einsum('ia,...a->...i', X, p)
-    chi2 = np.einsum('...i,...ij,...j->...', res, W, res)
-    return p, pcov, chi2, 2*nRuns - X.shape[1], L
-
-
 def Propagate(func, x, cov, h=1e-7):
-    """Value and error of func(x) with linear propagation of cov (numerical gradient)."""
+    """Value and error of func(x) with linear propagation of the covariance cov (numerical gradient)."""
     x = np.asarray(x, dtype=float)
     grad = np.array([(func(x + h*e) - func(x - h*e))/(2*h) for e in np.eye(len(x))])
     return func(x), np.sqrt(max(grad @ cov @ grad, 0.))
 
 
-def Label(name, m):
-    """Math-text plot label of a derived quantity of harmonic m."""
-    return {'|K_m,+2|': rf'$|K_{{{m},+2}}|$', '|K_m,-2|': rf'$|K_{{{m},-2}}|$', '|K_m,0|': rf'$|K_{{{m},0}}|$',
-            'r': r'$r = |K_{m,-2}|/|K_{m,+2}|$'.replace('m', str(m)), 'Delta psi [deg]': r'$\Delta\psi$ [deg]'}.get(name, name)
+def WrapDeg(angle, period=360.):
+    """Wraps an angle in degrees to (-period/2, period/2]."""
+    return -((-np.asarray(angle) + period/2) % period - period/2)
 
 
-def WrapDeg(angle):
-    """Wraps an angle in degrees to (-180, 180]."""
-    return -((-angle + 180.) % 360. - 180.)
+def BinnedMean(values, idx, nBins):
+    """Per-bin mean of (complex) values and per-bin counts; mean is 0 in empty bins."""
+    counts = np.bincount(idx, minlength=nBins).astype(float)
+    total = np.bincount(idx, np.real(values), nBins) + 1j*np.bincount(idx, np.imag(values), nBins)
+    mean = np.divide(total, counts, out=np.zeros(nBins, complex), where=counts > 0)
+    return mean, counts
 
 
-@dataclass
-class KernelResult:
-    """Kernel elements of one harmonic, with statistical and systematic (from K_m0) covariances."""
-    m: int
-    mode: str
-    thetas: np.ndarray
-    A: float
-    K0: complex                      # K_m0 subtracted (known0) or fitted (full, noconj); spurious map not included
-    K2: complex
-    Km2: complex
-    params: np.ndarray               # real parameters, order given by TERMS[mode]
-    cov: np.ndarray                  # statistical covariance of params
-    syst: np.ndarray                 # systematic covariance of params (error on K_m0 / spurious map)
-    chi2: float
-    dof: int
-    d: np.ndarray                    # reduced moments of each run (spurious map and known K_m0 subtracted)
-    dcov: np.ndarray                 # their 2x2 covariances
-    N: np.ndarray                    # events of each run
-    derived: dict = field(default_factory=dict)  # name -> (value, stat, syst)
+def AutoBins(countsAt, target, choices=BIN_CHOICES):
+    """Finest grid in choices where at least half of the events sit in bins with error sqrt(V/n) <= target."""
+    for nBins in choices:
+        n = countsAt(nBins)
+        with np.errstate(divide='ignore'):
+            good = (n > 0) & (np.sqrt(V_ISO/n) <= target)
+        if n[good].sum() >= 0.5*n.sum():
+            return nBins
+    return choices[-1]
 
 
-# ---------------------------------------------------------------- analysis class
-class ConjugateModulation():
-    """Measures K_m,+2 (modulation factor) and the conjugate K_m,-2 from runs at known polarization angles."""
+def Divisors(n):
+    """Divisors of n from n down to 2 (grids a map of n x n bins can be rebinned to)."""
+    return tuple(d for d in range(n, 1, -1) if n % d == 0)
 
-    def __init__(self, runs, A=1., harmonics=(2,), spmap=None, k0=None, mode='auto',
-                 clocking=False, phiLab=0., peakCut=True, nSigma=3., edgeCut=False):
-        """runs: list of (angle [deg], GRun or path); spmap: spurious map file (m=2); k0: {m: (K_m0, sigma)}."""
-        self.A = A
-        self.harmonics = tuple(harmonics)
-        self.mode = mode
-        self.k0 = {m: (complex(v[0]), complex(v[1]) if len(v) > 1 else 0j) for m, v in (k0 or {}).items()}
-        angles = np.array([float(a) for a, _ in runs])
-        self.thetas = np.radians(phiLab - angles if clocking else angles)   # eq. (4): theta = phi_lab - chi
-        self.runs = []
-        for _, run in runs:
-            if not isinstance(run, GRun):
-                run = GRun(run)
-                if peakCut:
-                    run.CutUnderPeak(nSigma)
-                if edgeCut:
-                    run.CutTheEdges()
-            self.runs.append(run)
-        if len(self.runs) < 2:
-            raise ValueError('At least two runs are needed')
-        self.spGPD = self._LoadSpurious(spmap) if spmap else None
-        self.spPath = spmap
-        self.results = {}
-        self.CheckAngles()
 
-    # ------------------------------------------------------------ inputs
-    def _LoadSpurious(self, path):
-        """Reads the spurious map (Q_SP, U_SP and errors, in units of 2cos/2sin) on its own grid."""
+def ReadRun(path, nSigma):
+    """Reads a file/dir with the standard cuts and keeps the events under its own PHA peak (nSigma)."""
+    run = GRun(path)
+    peak = run.CutUnderPeak(nSigma)
+    return run, peak
+
+
+# ---------------------------------------------------------------- spurious maps
+class SpuriousMaps():
+    """Spurious maps K_m,0 for m=2 and m=4 from unpolarized runs at 0 and 90 deg (or read from a SpMap file)."""
+
+    def __init__(self, grid, Q, U, Qerr, Uerr, counts, primary=None):
+        """Q, U, Qerr, Uerr: dicts m -> map in units of 2cos(m phi), 2sin(m phi) (as in SpMap files)."""
+        self.grid, self.Q, self.U, self.Qerr, self.Uerr = grid, Q, U, Qerr, Uerr
+        self.counts = counts
+        self.primary = primary
+
+    @classmethod
+    def FromRuns(cls, path0, path90, nSigma=3., mapbins=300):
+        """Builds both maps: Q_sp = (Q_0 + Q_90)/2 per bin, error as in XCFspurious (same formula for m=4)."""
+        print('\n' + '-'*30 + 'SPURIOUS MAPS (m=2 and m=4)' + '-'*30)
+        run0, peak0 = ReadRun(path0, nSigma)
+        run90, _ = ReadRun(path90, nSigma)
+        grid = GPD(mapbins=mapbins)
+        nb = mapbins*mapbins
+        Q, U, Qerr, Uerr = {}, {}, {}, {}
+        for m in HARMONICS:
+            maps = []
+            for run in (run0, run90):
+                idx = run.BinIndexes(grid)
+                counts = np.bincount(idx, minlength=nb).astype(float)
+                q = np.divide(np.bincount(idx, 2*np.cos(m*run.GetPhi()), nb), counts, out=np.zeros(nb), where=counts > 0)
+                u = np.divide(np.bincount(idx, 2*np.sin(m*run.GetPhi()), nb), counts, out=np.zeros(nb), where=counts > 0)
+                maps.append((q.reshape(mapbins, mapbins), u.reshape(mapbins, mapbins), counts.reshape(mapbins, mapbins)))
+            (Q0, U0, C0), (Q90, U90, C90) = maps
+            Q[m], U[m] = (Q0+Q90)/2., (U0+U90)/2.
+            ok = (C0 > 1) & (C90 > 1)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                Qerr[m] = np.where(ok, 0.5*np.sqrt((2-Q0**2)/(C0-1)+(2-Q90**2)/(C90-1)), 0)
+                Uerr[m] = np.where(ok, 0.5*np.sqrt((2-U0**2)/(C0-1)+(2-U90**2)/(C90-1)), 0)
+        par0 = peak0[0]
+        return cls(grid, Q, U, Qerr, Uerr, C0 + C90, primary=[par0[1]-par0[2], par0[1]+par0[2]])
+
+    @classmethod
+    def FromFile(cls, path):
+        """Reads a SpMap file: HDUs 1, 2, 5, 6 for m=2 (as GPD.ReadSpurious) and Q4_SP, U4_SP, Q4ERR, U4ERR for m=4."""
         nBins = fits.getheader(path, 1)['NAXIS1']
         sp = GPD(mapbins=nBins)
         sp.ReadSpurious(path)
-        return sp
-
-    def CheckAngles(self):
-        """Prints separation, noise amplification G = 1/|sin 2Delta| and warnings (eqs. 22-25)."""
-        print('-'*30 + 'CONJUGATE MODULATION' + '-'*30)
-        for theta, run in zip(np.degrees(self.thetas), self.runs):
-            print(f'  theta = {theta:8.3f} deg   N = {len(run.GetPhi())}   {run.GetPath()}')
-        if len(self.thetas) == 2:
-            delta = np.degrees(self.thetas[0] - self.thetas[1])
-            s2d = abs(np.sin(2*np.radians(delta)))
-            print(f'  Delta = {delta:.3f} deg, |sin 2Delta| = {s2d:.3f}, G = {1/s2d if s2d > 0 else np.inf:.2f}')
-            if s2d < 0.2:
-                print('  WARNING: Delta close to k*90 deg: K_m,+2 and K_m,-2 cannot be separated (eq. 22)')
-            if abs(WrapDeg(3*delta)/3) < 1.:
-                print('  WARNING: Delta is a multiple of 60 deg: lattice systematics cannot be separated (eq. 25)')
-        else:
-            X = DesignMatrix(self.thetas, self.A, TERMS['full'])
-            print(f'  {len(self.thetas)} angles, condition number of the full system: {np.linalg.cond(X):.2f}')
-
-    def Moments(self, m, binGrid=None):
-        """Returns (d, cov, N) of each run: mean of exp(i m phi) minus the spurious map (m=2), and its covariance."""
-        d, cov, N = [], [], []
-        for run in self.runs:
-            w = np.exp(1j*m*run.GetPhi())
-            if m == 2 and self.spGPD is not None:
-                idx = run.BinIndexes(self.spGPD)
-                w = w - 0.5*(self.spGPD.GetQ().ravel()[idx] + 1j*self.spGPD.GetU().ravel()[idx])
-            if binGrid is None:
-                d.append(w.mean())
-                cov.append(np.cov(np.vstack((w.real, w.imag)))/len(w))
-                N.append(len(w))
+        Q, U, Qerr, Uerr = {2: sp.GetQ()}, {2: sp.GetU()}, {2: sp.GetQerr()}, {2: sp.GetUerr()}
+        with fits.open(path) as hdul:
+            counts = np.array(hdul[4].data)
+            primary = np.array(hdul[0].data)
+            if all(name in hdul for name in ('Q4_SP', 'U4_SP', 'Q4ERR', 'U4ERR')):
+                Q[4], U[4] = np.array(hdul['Q4_SP'].data), np.array(hdul['U4_SP'].data)
+                Qerr[4], Uerr[4] = np.array(hdul['Q4ERR'].data), np.array(hdul['U4ERR'].data)
             else:
-                bd, bc, bn = self._BinnedMoments(w, run.BinIndexes(binGrid), binGrid)
-                d.append(bd)
-                cov.append(bc)
-                N.append(bn)
-        axis = 0 if binGrid is None else -1
-        return np.stack(d, axis=axis), np.stack(cov, axis=-3), np.stack(N, axis=axis)
+                print(f'WARNING: {path} has no m=4 spurious map (Q4_SP, U4_SP, Q4ERR, U4ERR): m=4 is skipped')
+        return cls(GPD(mapbins=nBins), Q, U, Qerr, Uerr, counts, primary=primary)
 
-    def _BinnedMoments(self, w, idx, grid):
-        """Per-bin mean of w and covariance of the mean (NaN where a bin has < 3 events)."""
-        nb = grid.GetRows()*grid.GetColumns()
-        n = np.bincount(idx, minlength=nb).astype(float)
-        x, y = w.real, w.imag
-        sx, sy = np.bincount(idx, x, nb), np.bincount(idx, y, nb)
-        sxx, syy, sxy = np.bincount(idx, x*x, nb), np.bincount(idx, y*y, nb), np.bincount(idx, x*y, nb)
-        with np.errstate(divide='ignore', invalid='ignore'):
-            mx, my = sx/n, sy/n
-            norm = np.where(n > 2, 1/((n-1)*n), np.nan)
-            cxx, cyy, cxy = (sxx - n*mx*mx)*norm, (syy - n*my*my)*norm, (sxy - n*mx*my)*norm
-        cov = np.stack([np.stack([cxx, cxy], -1), np.stack([cxy, cyy], -1)], -2)
-        return mx + 1j*my, cov, n
+    def Has(self, m):
+        """True if the spurious map of harmonic m is available."""
+        return m in self.Q
 
-    def _SpuriousSystematic(self, m):
-        """Covariance (2N x 2N) of the reduced moments due to the error on K_m0 (map errors and/or given sigma)."""
-        nRuns = len(self.runs)
-        S = np.zeros((2*nRuns, 2*nRuns))
-        if m == 2 and self.spGPD is not None:
-            nb = self.spGPD.GetRows()*self.spGPD.GetColumns()
-            w = np.array([np.bincount(run.BinIndexes(self.spGPD), minlength=nb)/len(run.GetPhi()) for run in self.runs])
-            for k, err in ((0, self.spGPD.GetQerr()), (1, self.spGPD.GetUerr())):
-                sigma2 = (0.5*np.asarray(err, float).ravel())**2
-                S[k::2, k::2] += (w*sigma2) @ w.T   # Cov(eps_j, eps_k) = sum_b w_jb w_kb sigma_b^2
-        if m in self.k0:
-            sig = self.k0[m][1]
-            S[0::2, 0::2] += sig.real**2
-            S[1::2, 1::2] += sig.imag**2 if sig.imag else sig.real**2
+    def Save(self, path, numGPD=35):
+        """Writes the SpMap file (same HDUs as XCFspurious.SaveMaps) plus Q4_SP, U4_SP, Q4ERR, U4ERR."""
+        hdr = fits.Header()
+        hdr['GPD_NUM'] = numGPD
+        hdr['PHA_BIN'] = "PHA_MIN, PHA_MAX"
+        hdr['Comment'] = 'Q and U spurious map (m=2), plus m=4 (Q4_SP, U4_SP)'
+        hdus = [fits.PrimaryHDU(data=self.primary, header=hdr),
+                fits.ImageHDU(data=self.Q[2], name='Q_SP'), fits.ImageHDU(data=self.U[2], name='U_SP'),
+                fits.ImageHDU(data=np.sqrt(self.Q[2]**2 + self.U[2]**2), name='M_SP'),
+                fits.ImageHDU(data=self.counts, name='COUNTS'),
+                fits.ImageHDU(data=self.Qerr[2], name='QERR'), fits.ImageHDU(data=self.Uerr[2], name='UERR')]
+        if self.Has(4):
+            hdus += [fits.ImageHDU(data=self.Q[4], name='Q4_SP'), fits.ImageHDU(data=self.U[4], name='U4_SP'),
+                     fits.ImageHDU(data=self.Qerr[4], name='Q4ERR'), fits.ImageHDU(data=self.Uerr[4], name='U4ERR')]
+        fits.HDUList(hdus).writeto(path, overwrite=True)
+        print(f'Spurious maps saved: {path}')
+
+    def AsGPD(self):
+        """GPD carrying the m=2 map, for GRun.MakeMaps (subtracts Q_SP, U_SP from q, u of every event)."""
+        gpd = GPD(mapbins=self.grid.GetRows())
+        gpd.SetSpuriousMap(self.Q[2], self.U[2])
+        gpd.SetSPErrorMap(self.Qerr[2], self.Uerr[2])
+        return gpd
+
+    def PerEvent(self, m, run):
+        """K_m,0 = (Q_sp + iU_sp)/2 of the map bin of every event of run."""
+        idx = run.BinIndexes(self.grid)
+        return 0.5*(self.Q[m].ravel()[idx] + 1j*self.U[m].ravel()[idx])
+
+    def ErrorCovariance(self, m, runs):
+        """Covariance (2N x 2N) of the reduced moments of runs due to the map errors (systematic, eq. 59)."""
+        nb = self.grid.GetRows()*self.grid.GetColumns()
+        w = np.array([np.bincount(run.BinIndexes(self.grid), minlength=nb)/len(run.GetPhi()) for run in runs])
+        S = np.zeros((2*len(runs), 2*len(runs)))
+        for k, err in ((0, self.Qerr[m]), (1, self.Uerr[m])):
+            sigma2 = np.nan_to_num(0.5*np.asarray(err, float).ravel())**2   # bins with 1-2 counts can have NaN errors
+            S[k::2, k::2] = (w*sigma2) @ w.T   # Cov(eps_j, eps_k) = sum_b w_jb w_kb sigma_b^2
         return S
 
-    def EmptyMapFraction(self):
-        """Fraction of events of each run falling in spurious-map bins without information (error = 0)."""
-        empty = (self.spGPD.GetQerr().ravel() == 0)
-        return [np.mean(empty[run.BinIndexes(self.spGPD)]) for run in self.runs]
+    def Rebinned(self, m, nBins):
+        """K_m,0 and counts of the map merged into nBins x nBins bins (counts-weighted; nBins must divide the grid)."""
+        n = self.grid.GetRows()
+        f = n//nBins
+        C = np.asarray(self.counts, float)
+        K = 0.5*(self.Q[m] + 1j*self.U[m])
+        Csum = C.reshape(nBins, f, nBins, f).sum(axis=(1, 3))
+        Ksum = (C*K).reshape(nBins, f, nBins, f).sum(axis=(1, 3))
+        return np.divide(Ksum, Csum, out=np.zeros_like(Ksum), where=Csum > 0), Csum
 
-    # ------------------------------------------------------------ solving
-    def ChooseMode(self, m):
-        """auto: 'full' with >= 3 runs, 'known0' with 2 runs if K_m0 is available (map for m=2 or given)."""
-        if self.mode != 'auto':
-            return self.mode
-        if len(self.runs) >= 3:
-            return 'full'
-        if (m == 2 and self.spGPD is not None) or m in self.k0:
-            return 'known0'
-        raise ValueError(f'm={m}: two runs need K_{m},0 from outside: give a spurious map (m=2), k0 for m={m}, '
-                         f'a third angle, or mode="noconj" (assumes K_{m},-2 = 0)')
+    def Plot(self, m, out=None, nBins=None):
+        """Draws |K_m,0| of the spurious map, rebinned for display only (automatic grid unless nBins is given)."""
+        C = np.asarray(self.counts, float)
+        Kglob = abs(np.sum(C*0.5*(self.Q[m] + 1j*self.U[m]))/C.sum())
+        if nBins is None:
+            nBins = AutoBins(lambda nb: self.Rebinned(m, nb)[1].ravel(), Kglob/SNR_K, Divisors(self.grid.GetRows()))
+        K, counts = self.Rebinned(m, nBins)
+        with np.errstate(divide='ignore'):
+            show = (counts > 0) & (np.sqrt(V_ISO/counts) <= Kglob)
+        MapHist(np.where(show, np.abs(K), np.nan), rf'$|K_{{{m},0}}|$',
+                f'Spurious map m={m}: mean |K{m},0| = {Kglob:.4f}   [{nBins}x{nBins} bins, display only]', f'spurious_m{m}', out, vmin=0.)
+
+
+# ---------------------------------------------------------------- one polarized run
+class PolarizedRun():
+    """Run at one lab angle: events corrected with the spurious maps, moments M2 and M4."""
+
+    def __init__(self, path, labAngle, spurious, nSigma=3.):
+        """Reads the run (own PHA peak cut), subtracts the m=2 map from q, u (GRun.MakeMaps) and the m=4 map."""
+        self.lab = labAngle
+        self.tag = f'deg{labAngle:g}'
+        self.run, self.peak = ReadRun(path, nSigma)
+        self.run.MakeMaps(spurious.AsGPD())           # q, u of every event minus Q_SP, U_SP of its bin
+        self.w = {2: 0.5*(self.run.GetQ() + 1j*self.run.GetU())}
+        if spurious.Has(4):
+            self.w[4] = np.exp(4j*self.run.GetPhi()) - spurious.PerEvent(4, self.run)
+
+    def Moment(self, m):
+        """Mean of the corrected exp(i m phi) and its 2x2 covariance (Re, Im)."""
+        w = self.w[m]
+        return w.mean(), np.cov(np.vstack((w.real, w.imag)))/len(w)
+
+    def MeasuredAngle(self):
+        """Measured polarization angle psi = 1/2 arg M2 (corrected) [deg]."""
+        return 0.5*np.degrees(np.angle(self.Moment(2)[0]))
+
+    def Binned(self, m, grid):
+        """Per-bin corrected moment and counts on the GPD grid `grid`."""
+        nb = grid.GetRows()*grid.GetColumns()
+        return BinnedMean(self.w[m], self.run.BinIndexes(grid), nb)
+
+    def PlotMoments(self, m, out=None, nBins=None):
+        """Maps and distributions of the corrected amplitude 2|M_m| and angle 1/2 arg M_m (automatic grid unless nBins)."""
+        d, cov = self.Moment(m)
+        auto = nBins is None
+        if auto:
+            nBins = AutoBins(lambda nb: self.Binned(m, GPD(mapbins=nb))[1], abs(d)/SNR_RUN)
+        M, counts = self.Binned(m, GPD(mapbins=nBins))
+        with np.errstate(divide='ignore'):
+            show = (counts > 0) & (np.sqrt(V_ISO/counts) <= 2*abs(d)/SNR_RUN) if auto else counts > 0
+        show = show.reshape(nBins, nBins)
+        amp, samp = Propagate(lambda x: 2*np.hypot(*x), [d.real, d.imag], cov)
+        ang, sang = Propagate(lambda x: 0.5*np.degrees(np.arctan2(x[1], x[0])), [d.real, d.imag], cov)
+        name = 'Modulation' if m == 2 else 'Amplitude'
+        grid = f'   [{nBins}x{nBins} bins]'
+        MapHist(np.where(show, 2*np.abs(M).reshape(nBins, nBins), np.nan), rf'$2|M_{m}|$',
+                f'{self.tag}: {name} 2|M{m}| (spurious corrected) = {amp:.4f} ± {samp:.4f}{grid}',
+                f'{self.tag}_M{m}_amplitude', out, vmin=0.)
+        MapHist(np.where(show, 0.5*np.degrees(np.angle(M)).reshape(nBins, nBins), np.nan), r'$\frac{1}{2}$arg' + f' $M_{m}$ [deg]',
+                f'{self.tag}: angle 1/2 arg M{m} (spurious corrected) = {ang:.2f} ± {sang:.2f} deg{grid}',
+                f'{self.tag}_M{m}_angle', out, vmin=-90., vmax=90.)
+
+
+# ---------------------------------------------------------------- two-angle analysis
+class TwoAngleKernel():
+    """Analytic two-angle inversion (sections 3-8) for one pair of runs, globally and in spatial bins."""
+
+    def __init__(self, runA, runB, thetaA, thetaB, spurious, A=1.):
+        """thetaA, thetaB: polarization angles in the detector frame [deg]."""
+        self.runs = (runA, runB)
+        self.thetas = np.radians([thetaA, thetaB])
+        self.spurious = spurious
+        self.A = A
+        self.tag = f'{runA.tag}_{runB.tag}'
+        self.delta = thetaA - thetaB
+        self.sin2d = abs(np.sin(2*np.radians(self.delta)))
+        self.results = {}
 
     def Solve(self, m):
-        """Solves harmonic m, stores and returns a KernelResult."""
-        mode = self.ChooseMode(m)
-        terms = TERMS[mode]
-        d, dcov, N = self.Moments(m)
-        k0 = self.k0.get(m, (0j, 0j))[0] if mode == 'known0' else 0j
-        d = d - k0
-        try:
-            p, pcov, chi2, dof, L = SolveKernel(self.thetas, self.A, d, dcov, terms)
-        except np.linalg.LinAlgError:
-            raise ValueError(f'm={m}, mode {mode}: the system is singular for these angles '
-                             '(two angles 90 deg apart cannot separate K_m,+2 and K_m,-2; eqs. 9 and 22)')
-        syst = L @ self._SpuriousSystematic(m) @ L.T
-        values = dict(zip(terms, p[0::2] + 1j*p[1::2]))
-        res = KernelResult(m, mode, self.thetas, self.A, values.get('K0', k0), values['K2'], values.get('Km2', 0j),
-                           p, pcov, syst, float(chi2), dof, d, dcov, N)
-        self._Derived(res, terms)
-        self.results[m] = res
-        return res
-
-    def _Derived(self, res, terms):
-        """Adds mu=|K_m2|, |K_m-2|, r and Delta psi (with stat and syst errors) to the result."""
-        i2 = 2*terms.index('K2')
-        functions = {'|K_m,+2|': lambda x: np.hypot(x[i2], x[i2+1])}
-        if 'Km2' in terms:
-            im = 2*terms.index('Km2')
-            functions['|K_m,-2|'] = lambda x: np.hypot(x[im], x[im+1])
-            functions['r'] = lambda x: np.hypot(x[im], x[im+1])/np.hypot(x[i2], x[i2+1])
-            dpsi0 = np.degrees(np.arctan2(res.params[i2+1], res.params[i2]) - np.arctan2(res.params[im+1], res.params[im]))
-            ref = WrapDeg(dpsi0)  # evaluate the angle close to its value to avoid the +-180 jump in the gradient
-            functions['Delta psi [deg]'] = lambda x: ref + WrapDeg(np.degrees(np.arctan2(x[i2+1], x[i2]) - np.arctan2(x[im+1], x[im])) - ref)
-        if 'K0' in terms:
-            functions['|K_m,0|'] = lambda x: np.hypot(x[0], x[1])
+        """Global K_m,+2 and K_m,-2 with statistical and (spurious map) systematic covariances; stores the result."""
+        moments = [run.Moment(m) for run in self.runs]
+        y = np.array([moments[0][0].real, moments[0][0].imag, moments[1][0].real, moments[1][0].imag])
+        C = np.zeros((4, 4))
+        C[:2, :2], C[2:, 2:] = moments[0][1], moments[1][1]
+        L = np.column_stack([self._Params(e) for e in np.eye(4)])     # the inversion is linear: p = L y
+        p = L @ y
+        cov = L @ C @ L.T
+        syst = L @ self.spurious.ErrorCovariance(m, [run.run for run in self.runs]) @ L.T
+        functions = {'|K+2|': lambda x: np.hypot(x[0], x[1]),
+                     '|K-2|': lambda x: np.hypot(x[2], x[3]),
+                     'r': lambda x: np.hypot(x[2], x[3])/np.hypot(x[0], x[1])}
+        ref = WrapDeg(np.degrees(np.arctan2(p[1], p[0]) - np.arctan2(p[3], p[2])))
+        functions['Delta psi'] = lambda x: ref + WrapDeg(np.degrees(np.arctan2(x[1], x[0]) - np.arctan2(x[3], x[2])) - ref)
+        derived = {}
         for name, f in functions.items():
-            value, stat = Propagate(f, res.params, res.cov)
-            _, syst = Propagate(f, res.params, res.syst)
-            res.derived[name] = (value, stat, syst)
+            value, stat = Propagate(f, p, cov)
+            derived[name] = (value, stat, Propagate(f, p, syst)[1])
+        self.results[m] = dict(params=p, cov=cov, syst=syst, derived=derived, d=[mo[0] for mo in moments])
+        return self.results[m]
 
-    def SolveAll(self):
-        """Solves every requested harmonic (skipping the ones that cannot be solved) and prints the summaries."""
-        for m in self.harmonics:
-            try:
-                self.Solve(m)
-            except ValueError as e:
-                print(f'\nSKIPPED m={m}: {e}')
-                continue
-            print(self.Summary(m))
-        return self.results
+    def _Params(self, y):
+        """(Re K+2, Im K+2, Re K-2, Im K-2) from y = (Re d1, Im d1, Re d2, Im d2) with the closed form."""
+        Kp, Km = TwoAngleClosedForm(y[0] + 1j*y[1], y[2] + 1j*y[3], *self.thetas, self.A)
+        return np.array([Kp.real, Kp.imag, Km.real, Km.imag])
 
-    # ------------------------------------------------------------ output
+    def BinSigma(self, n1, n2):
+        """Statistical error of each component of K_m,+-2 in a bin with n1, n2 events (eq. 51)."""
+        with np.errstate(divide='ignore'):
+            return np.sqrt(V_ISO*(1/n1 + 1/n2))/(self.A*self.sin2d)
+
+    def AutoBins(self, m):
+        """Finest grid where at least half of the events sit in bins with sigma <= |K_m,-2|/2 (signal above noise)."""
+        target = self.results[m]['derived']['|K-2|'][0]/SNR_K
+        for nBins in BIN_CHOICES:
+            grid = GPD(mapbins=nBins)
+            n1, n2 = (self.runs[j].Binned(m, grid)[1] for j in (0, 1))
+            good = (n1 > 0) & (n2 > 0) & (self.BinSigma(n1, n2) <= target)
+            if (n1+n2)[good].sum() >= 0.5*(n1.sum()+n2.sum()):
+                return nBins
+        return BIN_CHOICES[-1]
+
+    def Maps(self, m, nBins=None):
+        """Per-bin |K+2|, |K-2|, r, Delta psi on an nBins grid (None: AutoBins); returns (maps, nBins)."""
+        auto = nBins is None
+        if auto:
+            nBins = self.AutoBins(m)
+        grid = GPD(mapbins=nBins)
+        (d1, n1), (d2, n2) = (run.Binned(m, grid) for run in self.runs)
+        if auto:   # show only the bins where the statistical error is below the signal
+            show = (n1 > 0) & (n2 > 0) & (self.BinSigma(n1, n2) <= self.results[m]['derived']['|K-2|'][0])
+        else:
+            show = (n1 >= 10) & (n2 >= 10)
+        Kp, Km = TwoAngleClosedForm(d1, d2, *self.thetas, self.A)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            values = {'|K+2|': np.abs(Kp), '|K-2|': np.abs(Km), 'r': np.abs(Km)/np.abs(Kp),
+                      'Delta psi': WrapDeg(np.degrees(np.angle(Kp) - np.angle(Km)))}
+        maps = {name: np.where(show, z, np.nan).reshape(nBins, nBins) for name, z in values.items()}
+        print(f'{self.tag} m={m}: kernel maps on {nBins}x{nBins} bins ({"automatic" if auto else "given"}), '
+              f'{show.sum()} bins shown')
+        return maps, nBins
+
     def Summary(self, m):
-        """Returns a text summary of harmonic m."""
-        r = self.results[m]
-        terms = TERMS[r.mode]
-        stat = np.sqrt(np.diag(r.cov))
-        syst = np.sqrt(np.diag(r.syst))
-        lines = ['\n' + '='*90, f'HARMONIC m = {m}   mode: {MODE_TEXT[r.mode]}   runs: {len(r.thetas)}   A = {self.A}']
-        if m == 2 and self.spGPD is not None:
-            empty = ', '.join(f'{100*f:.2f}%' for f in self.EmptyMapFraction())
-            lines.append(f'Spurious map subtracted event by event: {self.spPath}   (events in empty map bins: {empty})')
-        if r.mode == 'known0':
-            lines.append(f'K_{m},0 subtracted (besides the map): {r.K0.real:+.6f} {r.K0.imag:+.6f}i')
-        lines.append(f'{"":18s}{"value":>12s}{"stat":>11s}{"syst":>11s}')
-        for k, term in enumerate(terms):
-            name = {'K0': f'K_{m},0', 'K2': f'K_{m},+2', 'Km2': f'K_{m},-2'}[term]
-            for part, j in (('Re', 2*k), ('Im', 2*k+1)):
-                lines.append(f'{part + " " + name:18s}{r.params[j]:+12.6f}{stat[j]:11.6f}{syst[j]:11.6f}')
-        for name, (value, s1, s2) in r.derived.items():
-            lines.append(f'{name.replace("m", str(m), 1) if name.startswith("|K") else name:18s}{value:+12.6f}{s1:11.6f}{s2:11.6f}')
-        if 'Delta psi [deg]' in r.derived:
-            lines.append('(Delta psi depends on the absolute angle calibration; moduli and r do not: remark 1.2)')
-        if r.dof > 0:
-            lines.append(f'chi2 / dof = {r.chi2:.2f} / {r.dof}')
-        if len(r.thetas) == 2 and r.mode == 'known0':
-            eps = np.sqrt(np.trace(self._SpuriousSystematic(m)[:2, :2]))
-            delta = r.thetas[0] - r.thetas[1]
-            if eps > 0:
-                ncross = 4*V_ISO*np.cos(delta)**2/(eps**2*np.sin(2*delta)**2)
-                lines.append(f'|eps(K_{m},0)| ~ {eps:.2e}: statistics stop helping above N_cross ~ {ncross:.2e} events (eq. 61)')
+        """Text table of the global result of harmonic m."""
+        res = self.results[m]
+        stat, syst = np.sqrt(np.diag(res['cov'])), np.sqrt(np.diag(res['syst']))
+        lines = ['\n' + '='*90,
+                 f'{self.tag}   m = {m}   theta = {np.degrees(self.thetas[0]):.2f}, {np.degrees(self.thetas[1]):.2f} deg   '
+                 f'Delta = {self.delta:.2f} deg   G = 1/|sin 2Delta| = {1/self.sin2d:.2f}   A = {self.A}',
+                 f'{"":16s}{"value":>12s}{"stat":>11s}{"syst":>11s}']
+        for k, name in enumerate(('Re K+2', 'Im K+2', 'Re K-2', 'Im K-2')):
+            lines.append(f'{name.replace("K", f"K_{m},"):16s}{res["params"][k]:+12.6f}{stat[k]:11.6f}{syst[k]:11.6f}')
+        for name, (value, s1, s2) in res['derived'].items():
+            label = name.replace('K', f'K_{m},') + (' [deg]' if name == 'Delta psi' else '')
+            lines.append(f'{label:16s}{value:+12.6f}{s1:11.6f}{s2:11.6f}')
+        value, s1, _ = res['derived']['|K-2|']
+        if value < 2*s1:
+            lines.append(f'NOTE: |K_{m},-2| is below 2 sigma: its maps show mostly noise')
         lines.append('='*90)
         return '\n'.join(lines)
 
-    def RequiredEvents(self, r, nSigma=3., m=2, mu=None):
-        """Eq. (55): total events needed to see a conjugate ratio r at nSigma (two angles; 3+ equispaced: sin=1)."""
-        if mu is None:
-            mu = self.results[m].derived['|K_m,+2|'][0] if m in self.results else 0.3
-        s2d = abs(np.sin(2*(self.thetas[0]-self.thetas[1]))) if len(self.thetas) == 2 else 1.
-        return 4*nSigma**2*V_ISO/(r**2*mu**2*self.A**2*s2d**2)
-
-    def PlotSummary(self, nBins=180):
-        """Phi distributions with their 2+4 harmonic description, and the reduced moments with the fitted ellipse."""
-        Fig = GFigure(1, 1 + len(self.results))
-        for run, theta in zip(self.runs, np.degrees(self.thetas)):
-            phi = run.GetPhi()
-            Fig.AddHist(phi, nBins, (-np.pi, np.pi), alpha=0.4, label=f'{theta:.1f} deg', normalized=True)
-            x = np.linspace(-np.pi, np.pi, 400)
-            c2, c4 = np.mean(np.exp(2j*phi)), np.mean(np.exp(4j*phi))
-            Fig.AddPlot(x, (1 + 2*np.real(c2*np.exp(-2j*x)) + 2*np.real(c4*np.exp(-4j*x)))/(2*np.pi), '-', label='m=2,4 moments')
-        Fig.AxesLabels(r'$\phi$ [rad]', 'Density')
-        Fig.SetTitle('Phi distributions')
-        Fig.TurnOnLegend()
-        for position, (m, r) in enumerate(self.results.items(), start=1):
-            t = np.linspace(0, np.pi, 300)
-            model = r.K0*(r.mode != 'known0') + 0.5*self.A*(r.K2*np.exp(2j*t) + r.Km2*np.exp(-2j*t))
-            Fig.AddPlot(model.real, model.imag, '-', label=r'model $\theta\in[0,180)$', position=position)
-            for j, theta in enumerate(np.degrees(r.thetas)):
-                Fig.AddErrorbar(r.d[j].real, r.d[j].imag, np.sqrt(r.dcov[j, 0, 0]), np.sqrt(r.dcov[j, 1, 1]),
-                                fmt='o', label=fr'run $\theta$={theta:.1f}', position=position)
-            ratio = r.derived.get('r')
-            Fig.SetTitle(f'm={m}' + (f'   r = {ratio[0]:.4f} ± {ratio[1]:.4f}' if ratio else ''), position=position)
-            Fig.AxesLabels(f'Re $d_{m}$', f'Im $d_{m}$', position=position)
-            Fig.SetEqual(position)
-            Fig.TurnOnGrid(position)
-            Fig.TurnOnLegend(position)
-        return Fig
-
-    def MakeMaps(self, m, nBins=30, minCounts=200):
-        """Solves harmonic m in every bin of an nBins x nBins grid; returns dict of maps (NaN where not solvable)."""
-        mode = self.ChooseMode(m)
-        terms = TERMS[mode]
-        grid = GPD(mapbins=nBins)
-        d, dcov, N = self.Moments(m, binGrid=grid)                      # (nb, nRuns), (nb, nRuns, 2, 2), (nb, nRuns)
-        if mode == 'known0':
-            d = d - self.k0.get(m, (0j, 0j))[0]
-        ok = np.all(N >= minCounts, axis=-1) & np.all(np.isfinite(dcov), axis=(-3, -2, -1))
-        maps = {name: np.full(nBins*nBins, np.nan) for name in ('|K_m,+2|', '|K_m,-2|', 'r', 'Delta psi [deg]', '|K_m,0|')}
-        maps['counts'] = N.sum(axis=-1)
-        if ok.any():
-            p, _, _, _, _ = SolveKernel(self.thetas, self.A, d[ok], dcov[ok], terms)
-            K = {t: p[:, 2*k] + 1j*p[:, 2*k+1] for k, t in enumerate(terms)}
-            maps['|K_m,+2|'][ok] = np.abs(K['K2'])
-            if 'Km2' in K:
-                maps['|K_m,-2|'][ok] = np.abs(K['Km2'])
-                maps['r'][ok] = np.abs(K['Km2'])/np.abs(K['K2'])
-                maps['Delta psi [deg]'][ok] = WrapDeg(np.degrees(np.angle(K['K2']) - np.angle(K['Km2'])))
-            if 'K0' in K:
-                maps['|K_m,0|'][ok] = np.abs(K['K0'])
-        print(f'm={m}: solved {ok.sum()} of {ok.size} bins ({nBins}x{nBins}, at least {minCounts} events per run)')
-        return {name: z.reshape(nBins, nBins) for name, z in maps.items()}
-
-    def PlotMaps(self, m, nBins=30, minCounts=200):
-        """Draws counts, |K_m,+2|, r and Delta psi (or |K_m,0|) maps of harmonic m."""
-        maps = self.MakeMaps(m, nBins, minCounts)
-        Fig = GFigure(2, 2)
-        Fig.SetFigureTitle(f'Kernel maps, m={m}  ({nBins}x{nBins} bins)')
-        last = 'Delta psi [deg]' if np.isfinite(maps['Delta psi [deg]']).any() else '|K_m,0|'
-        for position, name in enumerate(('counts', '|K_m,+2|', 'r', last)):
-            z = maps[name]
-            finite = z[np.isfinite(z)]
-            vmin, vmax = (-180., 180.) if name == last and last.startswith('Delta') else \
-                (0., np.percentile(finite, 99) if finite.size else 1.)
-            mapId = Fig.AddMap(z, vmin=vmin, vmax=vmax, position=position)
-            label = Label(name, m)
-            Fig.AddColorBar(mapId, label, position=position)
-            Fig.AxesLabels('X [mm]', 'Y [mm]', position=position)
-            Fig.SetTitle(label, position=position)
-        return Fig
+    def PlotMaps(self, m, nBins=None, out=None):
+        """One figure (map + distribution) for each of |K+2|, |K-2|, r and Delta psi of harmonic m."""
+        maps, nBins = self.Maps(m, nBins)
+        labels = {'|K+2|': rf'$|K_{{{m},+2}}|$', '|K-2|': rf'$|K_{{{m},-2}}|$',
+                  'r': rf'$r_{m} = |K_{{{m},-2}}|/|K_{{{m},+2}}|$', 'Delta psi': rf'$\Delta\psi_{m}$ [deg]'}
+        for name in K_NAMES:
+            value, stat, syst = self.results[m]['derived'][name]
+            unit = ' deg' if name == 'Delta psi' else ''
+            title = f'{self.tag} m={m}: {name} = {value:.4f} ± {stat:.4f} (stat) ± {syst:.4f} (syst){unit}   [{nBins}x{nBins} bins]'
+            limits = dict(vmin=-180., vmax=180.) if name == 'Delta psi' else dict(vmin=0.)
+            MapHist(maps[name], labels[name], title, f'{self.tag}_m{m}_{name.replace("|", "").replace(" ", "")}', out, **limits)
 
 
-# ---------------------------------------------------------------- self test
-def SelfTest():
-    """Reproduces the worked example of section 6 (A=1, Delta=45 deg) with the closed form and the general solver."""
-    K0, K2, Km2 = 0.0040*np.exp(1j*np.radians(40)), 0.1800+0j, 0.0180*np.exp(1j*np.radians(110))
-    thetas = np.radians([0., 45.])
-    M = Model(thetas, K0, K2, Km2)
-    print('Step 1, measured moments (note: Q1=+0.089986 U1=+0.011028 Q2=+0.011521 U2=+0.095649)')
-    for t, mj in zip((0, 45), M):
-        print(f'  theta={t:2d}  Q={mj.real:+.6f}  U={mj.imag:+.6f}')
-    d = M - K0
-    a, b = TwoAngleClosedForm(d[0], d[1], *thetas)
-    p, _, _, _, _ = SolveKernel(thetas, 1., d, np.tile(np.eye(2), (2, 1, 1)), TERMS['known0'])
-    print(f'Closed form : K2 = {a.real:+.6f}{a.imag:+.6f}i   K-2 = {b.real:+.6f}{b.imag:+.6f}i')
-    print(f'Solver      : K2 = {p[0]:+.6f}{p[1]:+.6f}i   K-2 = {p[2]:+.6f}{p[3]:+.6f}i')
-    print('Note (eq.44): K2 = +0.180000+0.000000i   K-2 = -0.006156+0.016914i')
-    r, dpsi = abs(b)/abs(a), WrapDeg(np.degrees(np.angle(a) - np.angle(b)))
-    print(f'r = {r:.6f} (0.1),  Delta psi = {dpsi:.4f} deg (-110)')
-    full = Model(np.radians([0., 90., 45.]), K0, K2, Km2)
-    p3, _, _, _, _ = SolveKernel(np.radians([0., 90., 45.]), 1., full, np.tile(np.eye(2), (3, 1, 1)), TERMS['full'])
-    print(f'0/90/45 programme (section 9.2): K0 = {p3[0]:+.6f}{p3[1]:+.6f}i  K2 = {p3[2]:+.6f}{p3[3]:+.6f}i  '
-          f'K-2 = {p3[4]:+.6f}{p3[5]:+.6f}i')
-    worst = max(abs(a-K2), abs(b-Km2), abs(p[0]+1j*p[1]-K2), abs(p[2]+1j*p[3]-Km2),
-                abs(p3[0]+1j*p3[1]-K0), abs(p3[2]+1j*p3[3]-K2), abs(p3[4]+1j*p3[5]-Km2))
-    print(f'Worst error on the injected values: {worst:.1e}  ->  {"OK" if worst < 1e-12 else "FAILED"}')
-    return worst < 1e-12
+# ---------------------------------------------------------------- plotting helper
+def MapHist(z, label, title, fileName, out=None, vmin=None, vmax=None, nHist=50):
+    """Figure with the map z (NaN = empty bin) and the distribution of its values; saved as out/fileName.png."""
+    Fig = GFigure(1, 2, figsize=(13, 5.5))
+    finite = z[np.isfinite(z)]
+    if vmin is None:
+        vmin = np.percentile(finite, 1) if finite.size else 0.
+    if vmax is None:
+        vmax = np.percentile(finite, 99) if finite.size else 1.
+    mapId = Fig.AddMap(z, vmin=vmin, vmax=vmax)
+    Fig.AddColorBar(mapId, label)
+    Fig.AxesLabels('X [mm]', 'Y [mm]')
+    Fig.SetTitle(label)
+    if finite.size:
+        Fig.AddHist(finite, nHist, (min(vmin, finite.min()), max(vmax, finite.max())), label=f'{finite.size} bins', position=1)
+        Fig.TurnOnLegend(1)
+    Fig.AxesLabels(label, 'Bins', position=1)
+    Fig.TurnOnGrid(1)
+    Fig.SetFigureTitle(title)
+    if out:
+        Fig.Save(os.path.join(out, fileName + '.png'))
+    return Fig
+
+
+def AssignAngles(runs):
+    """theta_j = psi_1 + s (lab_j - lab_1): phase from the measured angle of the first run, separation from the stage,
+    direction s = +-1 from the measured angles; prints the comparison."""
+    psi = np.array([run.MeasuredAngle() for run in runs])
+    lab = np.array([run.lab for run in runs])
+    deviations = {s: WrapDeg(psi - psi[0] - s*(lab - lab[0]), 180.) for s in (+1, -1)}
+    s = min(deviations, key=lambda k: np.abs(deviations[k]).sum())
+    thetas = psi[0] + s*(lab - lab[0])
+    print('\n' + '-'*30 + 'POLARIZATION ANGLES' + '-'*30)
+    print(f'Direction from the data: theta = psi({runs[0].tag}) {"+" if s > 0 else "-"} (lab - {lab[0]:g})')
+    print(f'{"run":>12s}{"lab [deg]":>11s}{"measured psi":>14s}{"theta used":>12s}{"psi-theta":>11s}')
+    for run, p, t in zip(runs, psi, thetas):
+        print(f'{run.tag:>12s}{run.lab:11.2f}{p:14.2f}{WrapDeg(t, 180.):12.2f}{WrapDeg(p - t, 180.):11.2f}')
+    if np.abs(deviations[s]).max() > 5.:
+        print('WARNING: measured and stage angles differ by more than 5 deg: check the --deg values')
+    return thetas
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Conjugate modulation (K_m,+2, K_m,-2) from runs at different polarization angles.')
-    parser.add_argument('--run', nargs=2, action='append', metavar=('ANGLE', 'PATH'), default=[],
-                        help='Polarization angle [deg] in the detector frame (or clocking angle with --clocking) and file/dir; repeat for every run')
+    parser = argparse.ArgumentParser(description='Conjugate modulation (K_m,+2, K_m,-2, r) from two polarization angles, m = 2 and 4.')
+    parser.add_argument('--deg', nargs=2, action='append', metavar=('ANGLE', 'PATH'), default=[], required=True,
+                        help='Lab angle [deg] and file/dir of a polarized run; repeat for every angle (2 expected)')
+    parser.add_argument('--sp0', type=str, help='Unpolarized run at 0 deg for the spurious maps (file/dir)')
+    parser.add_argument('--sp90', type=str, help='Unpolarized run at 90 deg for the spurious maps (file/dir)')
+    parser.add_argument('--spmap', type=str, help='Ready spurious map file (instead of --sp0/--sp90); needs the m=4 HDUs for m=4')
     parser.add_argument('--A', type=float, default=1., help='Polarization degree of the beam (default 1)')
-    parser.add_argument('--harmonics', type=int, nargs='+', default=[2], help='Harmonics m to analyse (default 2)')
-    parser.add_argument('--spmap', type=str, default=None, help='Spurious map file (SpMap*.fits): gives K_2,0 event by event')
-    parser.add_argument('--k0', nargs='+', action='append', default=[], metavar='M RE IM [SIGMA]',
-                        help='Known K_m,0 for harmonic M (and its error SIGMA, systematic); repeatable')
-    parser.add_argument('--mode', choices=('auto', 'known0', 'full', 'noconj'), default='auto',
-                        help='auto: full with >=3 runs, known0 with 2 runs; noconj assumes K_m,-2 = 0')
-    parser.add_argument('--clocking', action='store_true', help='ANGLE values are clocking angles chi: theta = phi_lab - chi')
-    parser.add_argument('--phi-lab', type=float, default=0., help='Beam polarization angle in the lab [deg] (with --clocking)')
-    parser.add_argument('--no-peak-cut', action='store_true', help='Do not keep only the events under the PHA peak')
-    parser.add_argument('--nsigma', type=float, default=3., help='PHA peak cut width in sigma (default 3)')
-    parser.add_argument('--edge-cut', action='store_true', help='Keep only |x|,|y| < 7 mm')
-    parser.add_argument('--maps', type=int, default=0, metavar='NBINS', help='Also solve in NBINS x NBINS bins and draw the maps')
-    parser.add_argument('--min-counts', type=int, default=200, help='Minimum events per run in a map bin (default 200)')
-    parser.add_argument('--target-r', type=float, default=None, help='Print the events needed to detect this r at 3 sigma (eq. 55)')
+    parser.add_argument('--nsigma', type=float, default=3., help='PHA peak cut width in sigma, per run (default 3)')
+    parser.add_argument('--bins', type=int, default=None, help='Grid of the kernel maps (default: automatic, see README)')
+    parser.add_argument('--pol-bins', type=int, default=None, help='Grid of the corrected M2/M4 maps of every run (default: automatic)')
+    parser.add_argument('--out', type=str, default=None, help='Folder where the plots are saved as PNG (created if missing)')
+    parser.add_argument('--save-spmap', action='store_true', help='Also save the spurious maps (m=2 and m=4) as OUT/SpMap.fits')
     parser.add_argument('--no-show', action='store_true', help='Do not open the plot windows')
-    parser.add_argument('--selftest', action='store_true', help='Run the worked example of the note and exit')
     args = parser.parse_args()
 
-    if args.selftest:
-        raise SystemExit(0 if SelfTest() else 1)
-    if len(args.run) < 2:
-        parser.error('give at least two --run ANGLE PATH')
-    k0 = {}
-    for item in args.k0:
-        if len(item) not in (3, 4):
-            parser.error('--k0 needs M RE IM [SIGMA]')
-        k0[int(item[0])] = (complex(float(item[1]), float(item[2])), float(item[3]) if len(item) == 4 else 0.)
+    if bool(args.spmap) == bool(args.sp0 or args.sp90) or (not args.spmap and not (args.sp0 and args.sp90)):
+        parser.error('give either --sp0 and --sp90, or --spmap')
+    if len(args.deg) < 2:
+        parser.error('give at least two --deg ANGLE PATH')
+    if args.save_spmap and not args.out:
+        parser.error('--save-spmap needs --out')
+    if args.out:
+        os.makedirs(args.out, exist_ok=True)
 
-    CM = ConjugateModulation([(float(a), p) for a, p in args.run], A=args.A, harmonics=args.harmonics, spmap=args.spmap,
-                             k0=k0, mode=args.mode, clocking=args.clocking, phiLab=args.phi_lab,
-                             peakCut=not args.no_peak_cut, nSigma=args.nsigma, edgeCut=args.edge_cut)
-    results = CM.SolveAll()
-    if args.target_r:
-        for m in results:
-            print(f'm={m}: events needed for r={args.target_r} at 3 sigma: {CM.RequiredEvents(args.target_r, 3., m):.3e}')
-    if results:
-        Fig = CM.PlotSummary()
-        if args.maps:
-            for m in results:
-                CM.PlotMaps(m, args.maps, args.min_counts)
-        if not args.no_show:
-            Fig.GDraw()
+    Spurious = SpuriousMaps.FromFile(args.spmap) if args.spmap else SpuriousMaps.FromRuns(args.sp0, args.sp90, args.nsigma)
+    if args.save_spmap:
+        Spurious.Save(os.path.join(args.out, 'SpMap.fits'))
+    harmonics = [m for m in HARMONICS if Spurious.Has(m)]
+    for m in harmonics:
+        Spurious.Plot(m, args.out)
+
+    Runs = [PolarizedRun(path, float(angle), Spurious, args.nsigma) for angle, path in args.deg]
+    for run in Runs:
+        for m in harmonics:
+            run.PlotMoments(m, args.out, args.pol_bins)
+    Thetas = AssignAngles(Runs)
+
+    for (i, runA), (j, runB) in itertools.combinations(enumerate(Runs), 2):
+        pair = TwoAngleKernel(runA, runB, Thetas[i], Thetas[j], Spurious, args.A)
+        if pair.sin2d < 0.2:
+            print(f'\nSKIPPED {pair.tag}: Delta = {pair.delta:.1f} deg is close to k*90 deg, K+2 and K-2 cannot be separated (eq. 22)')
+            continue
+        if abs(WrapDeg(pair.delta, 60.)) < 1.:
+            print(f'\nWARNING {pair.tag}: Delta = {pair.delta:.1f} deg is a multiple of 60 deg: lattice systematics (eq. 25)')
+        for m in harmonics:
+            pair.Solve(m)
+            print(pair.Summary(m))
+            pair.PlotMaps(m, args.bins, args.out)
+    if args.out:
+        print(f'\nPlots saved in {args.out}')
+    if not args.no_show:
+        plt.show(block=True)
