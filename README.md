@@ -6,7 +6,7 @@ They read the event FITS files and compute the Stokes parameters, modulation and
 
 ## Requirements
 
-Python 3.8+ and:
+Python 3.7+ with matplotlib 3.0+ (tested with Python 3.8, numpy 1.17, scipy 1.4, astropy 4.0, matplotlib 3.1, as in an older Anaconda, and with current versions), and:
 
 ```bash
 pip install -r requirements.txt

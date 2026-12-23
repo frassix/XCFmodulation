@@ -32,7 +32,7 @@ class GFigure():
         """Creates the matplotlib figure with automatic layout and text that follows the window size."""
         # 'constrained' layout re-arranges titles, labels and colorbars at every redraw, so they never overlap
         self.figure, ax = plt.subplots(nrows=nRows, ncols=nColumns, sharex=shareX, sharey=shareY,
-                                       figsize=figsize, layout='constrained')
+                                       figsize=figsize, constrained_layout=True)   # works with matplotlib >= 2.2
         self.axes = np.atleast_1d(ax).ravel()
         self._refSize = self.figure.get_size_inches().copy()
         self._baseFont = {}
@@ -146,7 +146,7 @@ class GFigure():
 
     def AddScatter(self, x, y, z=None, marker='.', s=12, label='Scatter', edgecolor='black', position=0):
         """Adds a scatter plot, optionally coloured by z."""
-        return self.axes[position].scatter(x, y, c=z, cmap=self.cmap, marker=marker, edgecolor=edgecolor, s=s, label=label)
+        return self.axes[position].scatter(x, y, c=z, cmap=self.cmap if z is not None else None, marker=marker, edgecolor=edgecolor, s=s, label=label)
 
     def DrawEllipse(self, xc, yc, a, b, angle=0, label='', position=0):
         """Draws an ellipse centred in (xc, yc), semi-axes a, b, rotated by angle [deg]."""
@@ -180,9 +180,13 @@ class GFigure():
     def AxesTicks(self, xticks=None, yticks=None, xlabels=None, ylabels=None, position=0):
         """Sets tick positions and (optional) tick labels."""
         if xticks is not None:
-            self.axes[position].set_xticks(xticks, xlabels)
+            self.axes[position].set_xticks(xticks)
+            if xlabels is not None:
+                self.axes[position].set_xticklabels(xlabels)
         if yticks is not None:
-            self.axes[position].set_yticks(yticks, ylabels)
+            self.axes[position].set_yticks(yticks)
+            if ylabels is not None:
+                self.axes[position].set_yticklabels(ylabels)
 
     def EdgeCut(self, Z, edge=7):
         """Returns the flattened part of map Z inside [-edge, edge] x [-edge, edge]."""
