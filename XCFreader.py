@@ -26,13 +26,12 @@ def PrintFitsHeaders(path):
 class GRun():
     """One acquisition: events read from FITS files, Stokes q/u per event and binned Q/U maps."""
 
-    def __init__(self, file_path, sCut=True, pattern='*.fits', recursive=False):
-        """Reads file_path (a file, or the files matching pattern in a directory, also in its subfolders if recursive),
-        applies the standard cuts if sCut and builds the maps."""
+    def __init__(self, file_path, sCut=True, pattern='*.fits'):
+        """Reads file_path (a file, or the files matching pattern in a directory), applies the standard cuts if sCut
+        and builds the maps."""
         self.path = file_path
         self.Cut = sCut
         self.pattern = pattern
-        self.recursive = recursive
         self.totalLiveTime = 0.
         self.modulation = None
         self.Phi = np.array([])
@@ -283,8 +282,7 @@ class GRun():
         """Reads every *.fits file in the directory and stacks the events."""
         files = self._FitsFiles()
         if not files:
-            where = 'or its subfolders ' if self.recursive else ''
-            raise FileNotFoundError(f"No files matching '{self.pattern}' found in '{self.path}' {where}")
+            raise FileNotFoundError(f"No files matching '{self.pattern}' found in '{self.path}'")
         print(f'Reading files: {files}')
         self._Append([self._ReadEvents(f) for f in files])
 
@@ -319,9 +317,8 @@ class GRun():
         return x_indices * y_ + y_indices
 
     def _FitsFiles(self):
-        """Returns the sorted list of files matching pattern in the input directory (and subfolders if recursive)."""
-        parts = (self.path, '**', self.pattern) if self.recursive else (self.path, self.pattern)
-        return sorted(glob.glob(os.path.join(*parts), recursive=self.recursive))
+        """Returns the sorted list of files matching pattern in the input directory."""
+        return sorted(glob.glob(os.path.join(self.path, self.pattern)))
 
     def _PrintCutInfo(self):
         """Prints which selection is used."""

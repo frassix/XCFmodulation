@@ -19,7 +19,7 @@ pip install -r requirements.txt
 Each event file is a FITS file with an `EVENTS` extension that has the columns
 `DETPHI2`, `ABSX`, `ABSY`, `PHA`, `NUM_CLU`, `LIVETIME`, `TRK_SIZE`, `TIME`.
 
-Wherever a path is asked for, you can give **one file** or **a directory**. With a directory, every `*.fits` file inside is read and stacked (in Python: `GRun(path, pattern='*_recon.fits', recursive=True)` also searches the subfolders; `XCFconjugate.py` does this by default).
+Wherever a path is asked for, you can give **one file** or **a directory**. With a directory, every `*.fits` file inside is read and stacked (`XCFconjugate.py` reads the `*_recon.fits` files; in Python, `GRun(path, pattern='*_recon.fits')`).
 
 Standard cuts, applied on reading (`GRun(path, sCut=False)` turns them off):
 `|ABSX| < 7.5 mm`, `|ABSY| < 7.5 mm`, `PHA > 0`, `NUM_CLU > 0`, `LIVETIME > 15`, `TRK_SIZE > 0`.
@@ -157,7 +157,7 @@ python XCFconjugate.py --deg -120 /data/GPD35/pol_m120/ --deg -75 /data/GPD35/po
 
 What it does:
 
-1. **Reads every run.** `--deg ANGLE PATH` gives a polarized run and its lab angle; repeat it for each angle. `PATH` is one file, or a directory: then every `*_recon.fits` file in it **and in all its subfolders** is read and stacked into one run (e.g. `/data2/XCF/gpddata/conjugate/deg150/` with one subfolder per acquisition). The same holds for `--sp0` and `--sp90`; `--pattern` changes the file name searched. Every run, spurious ones included, gets the standard cuts and keeps the events within ±3σ (`--nsigma`) of **its own** PHA peak.
+1. **Reads every run.** `--deg ANGLE PATH` gives a polarized run and its lab angle; repeat it for each angle. `PATH` is one file, or **one directory per angle** (e.g. `/data2/XCF/gpddata/conjugate/deg150/`): every `*_recon.fits` file directly in it is read and stacked into one run; subfolders are not searched. The same holds for `--sp0` and `--sp90`; `--pattern` changes the file name read (e.g. `--pattern '*.fits'`). Every run, spurious ones included, gets the standard cuts and keeps the events within ±3σ (`--nsigma`) of **its own** PHA peak.
 2. **Builds the spurious maps** from the unpolarized runs `--sp0` and `--sp90`: `(Q_0 + Q_90)/2` per bin with cos 2φ, sin 2φ (m = 2), and the same with cos 4φ, sin 4φ (m = 4, giving K<sub>4,0</sub>). The m = 2 map is identical to the one `XCFspurious.py` makes from the same runs. `--save-spmap` writes `OUT/SpMap.fits`: the usual HDUs, readable by all the other scripts, plus `Q4_SP`, `U4_SP`, `Q4ERR`, `U4ERR`.
 3. **Corrects every run.** The `q`, `u` of each event lose the m = 2 map value of its spatial bin (`GRun.MakeMaps`), and `exp(4iφ)` loses the m = 4 value. It draws the corrected modulation `2|M2|` and angle `½ arg M2` of each run, the standard polarization plots.
 4. **Measures m = 2.** For each pair of runs it computes the analytic two-angle inversion (eqs. 34–37), giving `|K_2,+2|`, `|K_2,−2|`, `r` and `Δψ`, globally and per bin.
@@ -186,7 +186,7 @@ Bins with a larger error are left blank. `--bins N` (K maps) and `--pol-bins N` 
 
 **Output.** Each figure shows one quantity: its map on the left and the distribution of the bins on the right. With `--out DIR`, every figure is saved there as PNG (plus `SpMap.fits` with `--save-spmap`). Nothing else is written. File names start with the run or the pair (`deg-120_M2_angle.png`, `deg-120_deg-75_m2_r.png`, `spurious_m4.png`, …). `--no-show` skips the windows.
 
-Options: `--A` (beam polarization degree, default 1), `--pattern` (files read in the directories, default `*_recon.fits`), `--nsigma` (PHA cut, default 3), `--bins`, `--pol-bins`, `--out`, `--save-spmap`, `--no-show`.
+Options: `--A` (beam polarization degree, default 1), `--pattern` (files read in each directory, default `*_recon.fits`), `--nsigma` (PHA cut, default 3), `--bins`, `--pol-bins`, `--out`, `--save-spmap`, `--no-show`.
 
 ## What is computed
 
