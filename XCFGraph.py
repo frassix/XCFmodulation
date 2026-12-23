@@ -6,13 +6,16 @@ from matplotlib.text import Text
 
 import XCFgpd as gpd
 
+NON_INTERACTIVE = ('agg', 'cairo', 'pdf', 'pgf', 'ps', 'svg', 'template')   # backends without a window
+
 
 class GFigure():
     """Figure with a grid of axes; every Add*/Set* method acts on the axes at index `position`."""
 
     def __init__(self, nRows=1, nColumns=1, shareX=False, shareY=False, figsize=None, fontsize=16):
         """Creates the figure with nRows x nColumns axes; figsize=None picks a size that fits the number of panels."""
-        plt.ion()
+        if plt.get_backend().lower() not in NON_INTERACTIVE:
+            plt.ion()   # only with a window: without one (e.g. Agg) old matplotlib would redraw at every artist
         self.xShape, self.yShape, _, _ = gpd.GPD().MapLimits()
         self.DotSize = 12
         self.LegendSize = fontsize+2
@@ -29,27 +32,52 @@ class GFigure():
         self._NewFigure(nRows, nColumns, shareX, shareY, figsize)
 
     def _NewFigure(self, nRows, nColumns, shareX, shareY, figsize):
-        """Creates the matplotlib figure with automatic layout and text that follows the window size."""
-        # 'constrained' layout re-arranges titles, labels and colorbars at every redraw, so they never overlap
-        self.figure, ax = plt.subplots(nrows=nRows, ncols=nColumns, sharex=shareX, sharey=shareY,
-                                       figsize=figsize, constrained_layout=True)   # works with matplotlib >= 2.2
+        """Creates the matplotlib figure; Layout() places the axes and texts follow the window size."""
+        self.figure, ax = plt.subplots(nrows=nRows, ncols=nColumns, sharex=shareX, sharey=shareY, figsize=figsize)
         self.axes = np.atleast_1d(ax).ravel()
+        self.nRows, self.nColumns = nRows, nColumns
         self._refSize = self.figure.get_size_inches().copy()
         self._baseFont = {}
+        self._scale = 1.
+        self._colorbars = False
         # a lambda (not a bound method) keeps the callback alive after this GFigure object is gone
         self.figure.canvas.mpl_connect('resize_event', lambda event: self._OnResize(event))
+        self.Layout()
 
     def _OnResize(self, event=None):
-        """Shrinks every text when the window is smaller than the figure size (never enlarges it)."""
+        """Shrinks every text when the window is smaller than the figure size (never enlarges it), then re-places the axes."""
         w, h = self.figure.get_size_inches()
-        scale = min(1., w/self._refSize[0], h/self._refSize[1])
+        self._scale = min(1., w/self._refSize[0], h/self._refSize[1])
         tickLabels = set()
         for ax in self.figure.axes:  # colorbars included
             tickLabels.update(ax.get_xticklabels(which='both') + ax.get_yticklabels(which='both'))
-            ax.tick_params(labelsize=self.ThicksSize*scale)
+            ax.tick_params(labelsize=self.ThicksSize*self._scale)
         for text in self.figure.findobj(Text):
             if text not in tickLabels:
-                text.set_fontsize(self._baseFont.setdefault(text, text.get_fontsize())*scale)
+                text.set_fontsize(self._baseFont.setdefault(text, text.get_fontsize())*self._scale)
+        self.Layout()
+
+    def Layout(self):
+        """Places the axes leaving room, computed from the font sizes, for tick labels, axis labels, titles and colorbars.
+        Done by hand so that the result is the same with every matplotlib version (3.0 cannot do it automatically)."""
+        W, H = self.figure.get_size_inches()*self.figure.dpi
+        px = self.figure.dpi/72*self._scale                     # points -> pixels
+        tick, label, title = self.ThicksSize*px, self.FontSize*px, self.TitleSize*px
+        pad = 0.6*label
+        left = 3.8*tick + 1.4*label + pad                        # y tick labels (~6 characters) + y label
+        bottom = 1.4*tick + 1.4*label + pad                      # x tick labels + x label
+        top = 1.4*title + pad + (2.4*title if self.figure._suptitle is not None else 0.)
+        cbarText = 3.8*tick + 1.4*label + pad if self._colorbars else 0.   # colorbar tick labels + colorbar label
+        cbarFrac = 0.09 if self._colorbars else 0.                         # colorbar bar: 1.04 -> 1.09 of the axes width
+        n, m = self.nColumns, self.nRows
+        axw = max((W/n - left - cbarText - pad)/(1 + cbarFrac), 0.05*W/n)
+        axh = max((H - top - m*bottom - (m-1)*(1.4*title + pad))/m, 0.05*H/m)
+        gapW = cbarFrac*axw + cbarText + pad + left
+        gapH = bottom + 1.4*title + pad
+        self.figure.subplots_adjust(left=left/W, right=min(1 - (cbarFrac*axw + cbarText + pad)/W, 0.99),
+                                    bottom=bottom/H, top=1 - top/H, wspace=gapW/axw, hspace=gapH/axh)
+        if self.figure._suptitle is not None:
+            self.figure._suptitle.set_y(1 - 0.4*title/H)
 
     # ---------------------------------------------------------------- style
     def ResetAround(self):
@@ -94,6 +122,9 @@ class GFigure():
         cax = self.axes[position].inset_axes([1.04, 0., 0.05, 1.])  # follows the map box, also with equal aspect
         cbar = self.figure.colorbar(mapId, cax=cax)
         cbar.set_label(label=label, fontsize=self.FontSize, weight='bold')
+        if not self._colorbars:
+            self._colorbars = True
+            self.Layout()
 
     def AddContour(self, x, y, z, levels=3, alpha=1, position=0):
         """Adds a contour plot of z(x, y)."""
@@ -164,7 +195,7 @@ class GFigure():
 
     # ---------------------------------------------------------------- axes
     def ApplyTightLayout(self, pad=1.08, h_pad=None, w_pad=None, rect=None):
-        """Applies matplotlib tight_layout once (replaces the automatic layout; call it before adding colorbars)."""
+        """Applies matplotlib tight_layout once instead of Layout() (it does not see the colorbars)."""
         self.figure.tight_layout(pad=pad, h_pad=h_pad, w_pad=w_pad, rect=rect)
 
     def AxesLabels(self, xlabel, ylabel, weight='bold', position=0):
@@ -205,7 +236,8 @@ class GFigure():
 
     def SetFigureTitle(self, suptitle):
         """Sets the figure title."""
-        self.figure.suptitle(suptitle, fontsize=self.TitleSize, weight='bold')
+        self.figure.suptitle(suptitle, fontsize=self.TitleSize, weight='bold', va='top')
+        self.Layout()
 
     def SetTitle(self, title, weight='bold', position=0):
         """Sets the axes title."""

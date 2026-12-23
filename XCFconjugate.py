@@ -191,16 +191,25 @@ class SpuriousMaps():
         return np.divide(Ksum, Csum, out=np.zeros_like(Ksum), where=Csum > 0), Csum
 
     def Plot(self, m, out=None, nBins=None):
-        """Draws |K_m,0| of the spurious map, rebinned for display only (automatic grid unless nBins is given)."""
+        """Draws |K_m,0| and the components Q_sp, U_sp of the spurious map (rebinned for display, automatic grid unless nBins)."""
         C = np.asarray(self.counts, float)
-        Kglob = abs(np.sum(C*0.5*(self.Q[m] + 1j*self.U[m]))/C.sum())
+        Kmean = np.sum(C*0.5*(self.Q[m] + 1j*self.U[m]))/C.sum()
+        Kglob = abs(Kmean)
         if nBins is None:
             nBins = AutoBins(lambda nb: self.Rebinned(m, nb)[1].ravel(), Kglob/SNR_K, Divisors(self.grid.GetRows()))
         K, counts = self.Rebinned(m, nBins)
         with np.errstate(divide='ignore'):
             show = (counts > 0) & (np.sqrt(V_ISO/counts) <= Kglob)
+        grid = f'   [{nBins}x{nBins} bins, display only]'
         MapHist(np.where(show, np.abs(K), np.nan), rf'$|K_{{{m},0}}|$',
-                f'Spurious map m={m}: mean |K{m},0| = {Kglob:.4f}   [{nBins}x{nBins} bins, display only]', f'spurious_m{m}', out, vmin=0.)
+                rf'Spurious map m={m}: mean $|K_{{{m},0}}|$ = {Kglob:.4f}{grid}', f'spurious_m{m}', out, vmin=0.)
+        for comp, z, mean, trig in (('Q', 2*K.real, 2*Kmean.real, 'cos'), ('U', 2*K.imag, 2*Kmean.imag, 'sin')):
+            z = np.where(show, z, np.nan)
+            finite = z[np.isfinite(z)]
+            lim = np.percentile(np.abs(finite), 99) if finite.size else 1.
+            label = rf'${comp}_{{sp}}^{{({m})}}$'
+            MapHist(z, label, rf'Spurious map m={m}: {label} = $\langle 2\{trig}\,{m}\phi \rangle$ = {mean:+.4f}{grid}',
+                    f'spurious_m{m}_{comp}', out, vmin=-lim, vmax=lim)
 
 
 # ---------------------------------------------------------------- one polarized run
@@ -210,7 +219,8 @@ class PolarizedRun():
     def __init__(self, path, labAngle, spurious, nSigma=3.):
         """Reads the run (own PHA peak cut), subtracts the m=2 map from q, u (GRun.MakeMaps) and the m=4 map."""
         self.lab = labAngle
-        self.tag = f'deg{labAngle:g}'
+        self.tag = f'deg{labAngle:g}'                     # file names
+        self.label = rf'${labAngle:g}^\circ$'            # titles
         self.run, self.peak = ReadRun(path, nSigma)
         self.run.MakeMaps(spurious.AsGPD())           # q, u of every event minus Q_SP, U_SP of its bin
         self.w = {2: 0.5*(self.run.GetQ() + 1j*self.run.GetU())}
@@ -246,10 +256,10 @@ class PolarizedRun():
         name = 'Modulation' if m == 2 else 'Amplitude'
         grid = f'   [{nBins}x{nBins} bins]'
         MapHist(np.where(show, 2*np.abs(M).reshape(nBins, nBins), np.nan), rf'$2|M_{m}|$',
-                f'{self.tag}: {name} 2|M{m}| (spurious corrected) = {amp:.4f} ± {samp:.4f}{grid}',
+                rf'{self.label}: {name} $2|M_{m}|$ (spurious corrected) = {amp:.4f} ± {samp:.4f}{grid}',
                 f'{self.tag}_M{m}_amplitude', out, vmin=0.)
-        MapHist(np.where(show, 0.5*np.degrees(np.angle(M)).reshape(nBins, nBins), np.nan), r'$\frac{1}{2}$arg' + f' $M_{m}$ [deg]',
-                f'{self.tag}: angle 1/2 arg M{m} (spurious corrected) = {ang:.2f} ± {sang:.2f} deg{grid}',
+        MapHist(np.where(show, 0.5*np.degrees(np.angle(M)).reshape(nBins, nBins), np.nan), rf'$\frac{{1}}{{2}}\arg M_{m}$ [$^\circ$]',
+                rf'{self.label}: angle $\frac{{1}}{{2}}\arg M_{m}$ (spurious corrected) = {ang:.2f} ± {sang:.2f}$^\circ${grid}',
                 f'{self.tag}_M{m}_angle', out, vmin=-90., vmax=90.)
 
 
@@ -263,7 +273,8 @@ class TwoAngleKernel():
         self.thetas = np.radians([thetaA, thetaB])
         self.spurious = spurious
         self.A = A
-        self.tag = f'{runA.tag}_{runB.tag}'
+        self.tag = f'{runA.tag}_{runB.tag}'                # file names
+        self.label = f'{runA.label} & {runB.label}'        # titles
         self.delta = thetaA - thetaB
         self.sin2d = abs(np.sin(2*np.radians(self.delta)))
         self.results = {}
@@ -354,11 +365,13 @@ class TwoAngleKernel():
         """One figure (map + distribution) for each of |K+2|, |K-2|, r and Delta psi of harmonic m."""
         maps, nBins = self.Maps(m, nBins)
         labels = {'|K+2|': rf'$|K_{{{m},+2}}|$', '|K-2|': rf'$|K_{{{m},-2}}|$',
-                  'r': rf'$r_{m} = |K_{{{m},-2}}|/|K_{{{m},+2}}|$', 'Delta psi': rf'$\Delta\psi_{m}$ [deg]'}
+                  'r': rf'$r_{m} = |K_{{{m},-2}}|/|K_{{{m},+2}}|$', 'Delta psi': rf'$\Delta\psi_{m}$ [$^\circ$]'}
         for name in K_NAMES:
             value, stat, syst = self.results[m]['derived'][name]
-            unit = ' deg' if name == 'Delta psi' else ''
-            title = f'{self.tag} m={m}: {name} = {value:.4f} ± {stat:.4f} (stat) ± {syst:.4f} (syst){unit}   [{nBins}x{nBins} bins]'
+            unit = r'$^\circ$' if name == 'Delta psi' else ''
+            symbol = labels[name].split(' [')[0].split(' = ')[0]
+            title = (f'{self.label}  m={m}: {symbol} = {value:.4f} ± {stat:.4f} (stat) ± {syst:.4f} (syst){unit}'
+                     f'   [{nBins}x{nBins} bins]')
             limits = dict(vmin=-180., vmax=180.) if name == 'Delta psi' else dict(vmin=0.)
             MapHist(maps[name], labels[name], title, f'{self.tag}_m{m}_{name.replace("|", "").replace(" ", "")}', out, **limits)
 
