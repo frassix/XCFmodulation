@@ -129,7 +129,8 @@ class SpuriousMaps():
         with fits.open(path) as hdul:
             counts = np.array(hdul[4].data)
             primary = np.array(hdul[0].data)
-            if all(name in hdul for name in ('Q4_SP', 'U4_SP', 'Q4ERR', 'U4ERR')):
+            names = [hdu.name for hdu in hdul]
+            if all(name in names for name in ('Q4_SP', 'U4_SP', 'Q4ERR', 'U4ERR')):
                 Q[4], U[4] = np.array(hdul['Q4_SP'].data), np.array(hdul['U4_SP'].data)
                 Qerr[4], Uerr[4] = np.array(hdul['Q4ERR'].data), np.array(hdul['U4ERR'].data)
             else:
